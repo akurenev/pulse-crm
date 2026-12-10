@@ -777,6 +777,38 @@ a {
 .field--icon > span:last-child { display: flex; align-items: center; gap: 9px; border: 1px solid var(--border-strong); border-radius: 8px; padding: 0 11px; color: #657187; }
 .field--icon input { width: 100%; border: 0; padding: 0; box-shadow: none; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 7px; }
+.deal-export-dialog { max-height: calc(100dvh - 32px); }
+.deal-export-form .empty-copy { margin: 0; }
+.export-period, .export-stages, .export-stages fieldset { min-width: 0; }
+.export-period__switch { display: flex; gap: 3px; margin-bottom: 12px; border-radius: 9px; background: #f2f4f7; padding: 3px; }
+.export-period__switch button { flex: 1; border-radius: 7px; padding: 7px; color: #475467; font-size: 13px; font-weight: 620; }
+.export-period__switch button[aria-pressed="true"] { background: white; box-shadow: 0 1px 4px #1018281c; color: var(--accent); }
+.export-period__dates, .export-stages__grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.export-period__dates { align-items: end; }
+.export-period input { width: 100%; min-width: 0; }
+.export-stages__header { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; color: var(--muted); font-size: 12px; }
+.export-stages__header > :first-child { margin-right: auto; color: #475467; font-weight: 620; }
+.export-stages__header button { color: var(--accent); font-weight: 620; }
+.export-stages__header button:hover { text-decoration: underline; }
+.export-stages__list { max-height: 190px; overflow-y: auto; border: 1px solid var(--border); border-radius: 9px; padding: 7px; }
+.export-stages__list fieldset + fieldset { margin-top: 10px; }
+.export-stages__list legend { padding: 3px 6px; color: var(--muted); font-size: 12px; font-weight: 620; overflow-wrap: anywhere; }
+.export-stages__grid { gap: 2px 6px; }
+.export-stages__grid label { display: flex; align-items: center; gap: 8px; min-height: 34px; border-radius: 6px; padding: 5px 6px; cursor: pointer; font-size: 13px; overflow-wrap: anywhere; }
+.export-stages__grid label:hover { background: var(--surface-soft); }
+.export-stages__grid label:has(:checked) { background: var(--accent-soft); color: var(--accent-hover); }
+.export-stages__grid input { flex-shrink: 0; width: 16px; height: 16px; accent-color: var(--accent); }
+@media (max-width: 500px) {
+  .dialog-content.deal-export-dialog { padding: 16px; }
+  .deal-export-dialog .dialog-header { margin-bottom: 12px; }
+  .deal-export-form { gap: 10px; }
+  .deal-export-form .dialog-actions { margin-top: 0; }
+  .export-period__switch { margin-bottom: 8px; }
+  .export-period__dates, .export-stages__grid { grid-template-columns: minmax(0, 1fr); }
+  .export-period__dates { gap: 8px; }
+  .export-stages__grid label { min-height: 40px; }
+  .export-stages__header { flex-wrap: wrap; gap: 4px 8px; }
+}
 .new-deal-link-picker__input { display: flex; min-width: 0; align-items: center; gap: 6px; }
 .new-deal-link-picker__input input { width: 100%; }
 .new-deal-link-picker__input button { display: grid; width: 30px; height: 30px; flex: 0 0 auto; place-items: center; border-radius: 7px; background: #f2f3f6; color: #536076; font-size: 18px; }

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from io import BytesIO
 
@@ -278,6 +278,94 @@ async def test_export_all_fields_month_boundaries_and_workspace_isolation(
 
 
 @pytest.mark.asyncio
+async def test_export_date_range_and_pipeline_stages(
+    client: httpx.AsyncClient, owner_auth: dict[str, object], export_enabled: None
+) -> None:
+    workspace_id = uuid.UUID(str(owner_auth["workspace"]["id"]))  # type: ignore[index]
+    # The two local days span a month boundary and the end of daylight saving time.
+    start = datetime(2026, 10, 31, 4, tzinfo=UTC)
+    end = datetime(2026, 11, 2, 5, tzinfo=UTC)
+    tick = timedelta(microseconds=1)
+    async with SessionLocal() as db:
+        workspace = await db.get(Workspace, workspace_id)
+        assert workspace is not None
+        workspace.timezone = "America/New_York"
+        stages = await db.scalars(
+            sa.select(Stage).where(Stage.workspace_id == workspace_id).order_by(Stage.position)
+        )
+        new, pending, won = stages.all()[:3]
+        other = Pipeline(workspace_id=workspace_id, name="Другие продажи")
+        db.add(other)
+        await db.flush()
+        same_name = Stage(
+            workspace_id=workspace_id, pipeline_id=other.id, name=pending.name, position=0
+        )
+        db.add(same_name)
+        await db.flush()
+        for title, stage, when in [
+            ("Before", pending, start - tick),
+            ("First", pending, start),
+            ("Unselected", new, start + timedelta(hours=1)),
+            ("Other pipeline", same_name, start + timedelta(hours=2)),
+            ("Last", won, end - tick),
+            ("After", won, end),
+        ]:
+            db.add(
+                Deal(
+                    workspace_id=workspace_id,
+                    pipeline_id=stage.pipeline_id,
+                    stage_id=stage.id,
+                    title=title,
+                    created_at=datetime(2026, 1, 1, tzinfo=UTC),
+                    next_purchase_at=when,
+                )
+            )
+        selected = [str(pending.id), str(won.id)]
+        other_id = str(same_name.id)
+        pipeline_id = str(pending.pipeline_id)
+        await db.commit()
+
+    def titles(response: httpx.Response) -> list[str]:
+        assert response.status_code == 200, response.text[:200]
+        sheet = load_workbook(BytesIO(response.content)).active
+        assert sheet is not None
+        return [row[1] for row in sheet.iter_rows(min_row=2, values_only=True)]
+
+    period = {
+        "date_from": "2026-10-31",
+        "date_to": "2026-11-01",
+        "date_field": "next_purchase_at",
+    }
+    filters = {**period, "stage_ids": [*selected, other_id], "pipeline_id": pipeline_id}
+    response = await client.post("/api/v1/deals/export", headers=headers(owner_auth), json=filters)
+    assert titles(response) == ["First", "Last"]
+    assert "deals-2026-10-31_2026-11-01.xlsx" in response.headers["content-disposition"]
+    async with SessionLocal() as db:
+        audit = await db.scalar(
+            sa.select(ActivityEvent).where(ActivityEvent.event_type == "deals.export.downloaded")
+        )
+        assert audit is not None
+        assert {key: audit.payload[key] for key in filters} == filters
+        assert audit.payload["count"] == 2
+
+    for payload, expected in [
+        ({**period, "stage_ids": selected}, ["First", "Last"]),
+        (
+            {**period, "date_to": "2026-10-31", "stage_ids": []},
+            ["First", "Unselected", "Other pipeline"],
+        ),
+        (
+            {"month": "2026-10", "date_field": "next_purchase_at", "stage_ids": [other_id]},
+            ["Other pipeline"],
+        ),
+    ]:
+        response = await client.post(
+            "/api/v1/deals/export", headers=headers(owner_auth), json=payload
+        )
+        assert titles(response) == expected
+
+
+@pytest.mark.asyncio
 async def test_export_exceeds_list_page_and_checks_row_limit(
     client: httpx.AsyncClient,
     owner_auth: dict[str, object],
@@ -340,13 +428,23 @@ async def test_export_exceeds_list_page_and_checks_row_limit(
         {"month": "0000-01"},
         {"month": "9999-12"},
         {"month": "2026-10", "date_field": "deleted_at"},
+        {},
+        {"date_from": "2026-10-31"},
+        {"date_to": "2026-11-01"},
+        {"month": "2026-10", "date_from": "2026-10-31", "date_to": "2026-11-01"},
+        {"date_from": "2026-11-01", "date_to": "2026-10-31"},
+        {"date_from": "2026-02-29", "date_to": "2026-03-01"},
+        {"date_from": "2026-10-31T00:00:00", "date_to": "2026-11-01"},
+        {"date_from": 0, "date_to": "2026-11-01"},
+        {"date_from": "2026-11-01", "date_to": "9999-12-31"},
+        {"month": "2026-10", "stage_ids": ["invalid"]},
     ],
 )
-async def test_export_rejects_invalid_periods(
+async def test_export_rejects_invalid_filters(
     client: httpx.AsyncClient,
     owner_auth: dict[str, object],
     export_enabled: None,
-    payload: dict[str, str],
+    payload: dict[str, object],
 ) -> None:
     response = await client.post("/api/v1/deals/export", headers=headers(owner_auth), json=payload)
     assert response.status_code == 422
