@@ -5,19 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
 from email.utils import make_msgid
-from typing import Any
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.private import PrivateValidationRoute
 from app.db import get_session
 from app.integrations.s3 import (
     MAX_ATTACHMENT_BYTES,
@@ -66,30 +62,6 @@ from app.services.access import ensure_deal_access
 from app.services.data_access import enforce_cursor_page_budget
 from app.services.events import record_domain_event
 from app.services.jobs import enqueue_job
-
-
-class PrivateValidationRoute(APIRoute):
-    """Pydantic errors must never echo submitted mailbox passwords."""
-
-    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
-        original = super().get_route_handler()
-
-        async def private_handler(request: Request) -> Response:
-            try:
-                return await original(request)
-            except RequestValidationError as exc:
-                return JSONResponse(
-                    status_code=422,
-                    content={
-                        "detail": [
-                            {"loc": list(error["loc"]), "msg": error["msg"], "type": error["type"]}
-                            for error in exc.errors()
-                        ]
-                    },
-                )
-
-        return private_handler
-
 
 router = APIRouter(prefix="/mail", tags=["personal-mail"], route_class=PrivateValidationRoute)
 MAX_MAIL_ATTACHMENTS = 10

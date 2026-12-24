@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.db import get_session
+from app.integrations.dadata import marked_details
 from app.integrations.identity import IdentityNormalizationError, sync_contact_points
 from app.integrations.models import (
     ChannelConnection,
@@ -548,6 +549,17 @@ async def update_company(
             )
     values = payload.model_dump(exclude_unset=True, exclude={"expected_version"}, mode="json")
     _synchronize_communication_fields(values, payload.model_fields_set, existing=existing_company)
+    if (
+        "inn" in values
+        and values["inn"] != existing_company.inn
+        and "custom_fields" not in values
+        and (outdated := marked_details(existing_company.custom_fields))
+    ):
+        values["custom_fields"] = {
+            key: value
+            for key, value in existing_company.custom_fields.items()
+            if key not in outdated and key != "dadata_fields"
+        }
     values.update(version=payload.expected_version + 1, updated_at=datetime.now(UTC))
     company = (
         await db.execute(

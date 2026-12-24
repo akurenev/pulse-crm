@@ -17,6 +17,7 @@ import {
   Pause,
   Pencil,
   Play,
+  Plug,
   Plus,
   RefreshCcw,
   RotateCcw,
@@ -64,6 +65,7 @@ import type {
   InvitationCreated,
 } from "../types/api";
 import type { Pipeline } from "../types/crm";
+import { DaDataSettings } from "./DaDataSettings";
 
 const DEMO_NOW = "2026-08-28T08:00:00+05:00";
 
@@ -114,12 +116,13 @@ export default function SettingsPage() {
   const { pipeline, pipelines, deals, loading } = useCrm();
   return (
     <div className="page settings-page">
-      <header className="page-header"><div><h1>Настройки</h1><p>Воронки, поля, каналы, уведомления и импорт</p></div></header>
+      <header className="page-header"><div><h1>Настройки</h1><p>Воронки, поля, каналы, интеграции, уведомления и импорт</p></div></header>
       <Tabs.Root defaultValue="pipelines" orientation="vertical" className="settings-layout">
         <Tabs.List className="settings-nav" aria-label="Разделы настроек">
           <Tabs.Trigger value="pipelines"><Settings2 size={18} /> Воронки и поля</Tabs.Trigger>
           <Tabs.Trigger value="users"><Users size={18} /> Пользователи</Tabs.Trigger>
           <Tabs.Trigger value="channels"><MessageCircle size={18} /> Каналы</Tabs.Trigger>
+          <Tabs.Trigger value="integrations"><Plug size={18} /> Интеграции</Tabs.Trigger>
           <Tabs.Trigger value="notifications"><ShieldCheck size={18} /> Оповещения</Tabs.Trigger>
           <Tabs.Trigger value="import"><Database size={18} /> Импорт</Tabs.Trigger>
         </Tabs.List>
@@ -127,6 +130,7 @@ export default function SettingsPage() {
           <Tabs.Content value="pipelines"><PipelinesPanel currentPipeline={pipeline} dealsCount={deals.length} /></Tabs.Content>
           <Tabs.Content value="users"><InviteUsersPanel /></Tabs.Content>
           <Tabs.Content value="channels"><ChannelsPanel pipelines={pipelines} currentPipelineId={pipeline.id} routingLoading={loading} /></Tabs.Content>
+          <Tabs.Content value="integrations"><SettingsHeading title="Интеграции" /><DaDataSettings /></Tabs.Content>
           <Tabs.Content value="notifications"><NotificationsPanel pipelines={pipelines} /></Tabs.Content>
           <Tabs.Content value="import"><ImportPanel /></Tabs.Content>
         </div>

@@ -1358,6 +1358,64 @@ def test_amo_company_inn_supports_simple_and_legal_entity_fields(
     assert _amo_company_inn({"custom_fields_values": [custom_field]}) == expected
 
 
+async def test_company_reimport_keeps_only_marked_dadata_values_for_same_inn() -> None:
+    async with SessionLocal() as db:
+        workspace = Workspace(name="Test", slug="amocrm-dadata")
+        db.add(workspace)
+        await db.flush()
+        company = Company(workspace_id=workspace.id, name="Test", inn="0000000000")
+        db.add(company)
+        await db.commit()
+
+        # A separate DaData run finishes while the importer still holds a cached company.
+        details = {
+            "full_name": "Тестовая организация",
+            "kpp": "000000001",
+            "ogrn": "0000000000001",
+            "okved": "62.01",
+            "legal_address": "Тестовый город",
+            "registration_status": "ACTIVE",
+        }
+        async with SessionLocal.begin() as other:
+            await other.execute(
+                sa.update(Company)
+                .where(Company.id == company.id)
+                .values(
+                    version=2,
+                    custom_fields={
+                        **details,
+                        "amo_501": "obsolete",
+                        "dadata_fields": [*details, "amo_501", {}, "kpp"],
+                    },
+                )
+            )
+
+        async def reimport(inn: str) -> None:
+            await PulseAmoWriter().upsert(
+                db,
+                workspace_id=workspace.id,
+                entity=AmoEntity(
+                    "companies",
+                    "20",
+                    {
+                        "name": "Обновлённое название",
+                        "custom_fields_values": [{"field_code": "INN", "values": [{"value": inn}]}],
+                    },
+                ),
+                existing_internal_id=company.id,
+                user_mapping={},
+            )
+            await db.refresh(company)
+
+        await reimport("00000-00000")
+        assert company.version == 3
+        assert company.name == "Обновлённое название"
+        assert company.custom_fields == {**details, "dadata_fields": list(details)}
+        await reimport("0000000001")
+        assert company.inn == "0000000001"
+        assert company.custom_fields == {}
+
+
 @pytest.mark.asyncio
 async def test_shared_system_stage_ids_remain_scoped_to_their_pipelines() -> None:
     async with SessionLocal() as db:

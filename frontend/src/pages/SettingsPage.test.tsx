@@ -74,6 +74,17 @@ describe("SettingsPage custom fields", () => {
   });
 });
 
+describe("SettingsPage integrations", () => {
+  it("explains the server requirement without collecting real keys in demo mode", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(screen.getByRole("tab", { name: "Интеграции" }));
+    expect(screen.getByRole("heading", { name: "DaData" })).toBeInTheDocument();
+    expect(screen.getByText(/доступны после подключения CRM к серверу/)).toBeInTheDocument();
+    expect(screen.queryByLabelText("API-ключ DaData")).not.toBeInTheDocument();
+  });
+});
+
 describe("SettingsPage subscription imports", () => {
   it("offers an XLSX preview with pipeline and assignee selection", async () => {
     const user = userEvent.setup();

@@ -1,0 +1,34 @@
+.company-inn {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.company-inn .field { flex: 1 1 148px; min-width: 0; }
+.company-inn input { width: 100%; }
+.company-inn .button { flex-grow: 1; }
+
+.company-lookup {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 14px;
+  color: #344054;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.company-lookup dl { display: grid; gap: 6px; }
+.company-lookup dl > div { display: grid; grid-template-columns: 115px minmax(0, 1fr); gap: 12px; }
+.company-lookup dt { color: var(--muted); font-size: 12px; }
+.company-lookup dd strong { font-weight: 600; }
+.company-lookup__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.company-lookup__warning { color: #904700; font-size: 13px; }
+.company-liquidated { color: #b42318; }
+
+@media (max-width: 440px) {
+  .company-lookup dl > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .company-lookup__actions .button { width: 100%; }
+}

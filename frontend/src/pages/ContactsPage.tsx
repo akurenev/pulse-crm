@@ -6,9 +6,11 @@ import { Link, useSearchParams } from "react-router-dom";
 
 import { Avatar } from "../components/Avatar";
 import { Button } from "../components/Button";
+import { CompanyFields, CompanyRequisites } from "../components/CompanyFields";
 import { ContactPointFields } from "../components/ContactPointFields";
 import { contacts, users } from "../data/demo";
 import { ApiError, api, remoteEnabled } from "../lib/api";
+import { companyRequisitesPatch } from "../lib/company-requisites";
 import { deepLinkEntityId } from "../lib/deep-links";
 import { contactPointValues, readContactPoints } from "../lib/contact-points";
 import { parseDealTags } from "../lib/deal-tags";
@@ -98,9 +100,13 @@ export default function ContactsPage() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [selectedContact, setSelectedContact] = useState<Contact | null>(null);
   const [selectedApiContact, setSelectedApiContact] = useState<ApiContact | null>(null);
-  const [selectedCompany, setSelectedCompany] = useState<ApiCompany | null>(null);
+  const [currentCompany, setCurrentCompany] = useState<ApiCompany | null>(null);
   const [contactEditing, setContactEditing] = useState(false);
-  const [companyEditing, setCompanyEditing] = useState(false);
+  // A background fill may refresh the live record while the form is open.
+  // Keep the form and its optimistic version together until save or cancel.
+  const [companyDraft, setCompanyDraft] = useState<ApiCompany | null>(null);
+  const companyEditing = companyDraft !== null && companyDraft.id === currentCompany?.id;
+  const selectedCompany = companyEditing ? companyDraft : currentCompany;
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
@@ -249,7 +255,7 @@ export default function ContactsPage() {
   useEffect(() => {
     if (!isEmployee || view === "contacts") return;
     setView("contacts");
-    setSelectedCompany(null);
+    setCurrentCompany(null);
     setDialogOpen(false);
   }, [isEmployee, view]);
 
@@ -262,9 +268,9 @@ export default function ContactsPage() {
       const mappedContact = contactFromApi(apiContact, usersById);
       setSelectedContact(mappedContact);
       setSelectedApiContact(apiContact);
-      setSelectedCompany(null);
+      setCurrentCompany(null);
       setContactEditing(false);
-      setCompanyEditing(false);
+      setCompanyDraft(null);
       setSaveError("");
       return;
     }
@@ -272,9 +278,9 @@ export default function ContactsPage() {
     if (demoContact) {
       setSelectedContact(demoContact);
       setSelectedApiContact(null);
-      setSelectedCompany(null);
+      setCurrentCompany(null);
       setContactEditing(false);
-      setCompanyEditing(false);
+      setCompanyDraft(null);
       setSaveError("");
     }
   }, [availableAssignees, demoContacts, routedContactFromPage, routedContactId, routedContactQuery.data]);
@@ -287,10 +293,9 @@ export default function ContactsPage() {
     if (!company) return;
     setSelectedContact(null);
     setSelectedApiContact(null);
-    setSelectedCompany(company);
+    setCurrentCompany(company);
     setContactEditing(false);
-    setCompanyEditing(false);
-    setSaveError("");
+    setCompanyDraft((draft) => draft?.id === company.id ? draft : null);
   }, [demoCompanies, isEmployee, routedCompanyFromPage, routedCompanyId, routedCompanyQuery.data, routedContactId]);
 
   useEffect(() => {
@@ -316,10 +321,10 @@ export default function ContactsPage() {
       }, { replace: true });
       setSelectedContact(null);
       setSelectedApiContact(null);
-      setSelectedCompany(null);
+      setCurrentCompany(null);
       setDialogOpen(false);
       setContactEditing(false);
-      setCompanyEditing(false);
+      setCompanyDraft(null);
       setDeleteConfirmOpen(false);
       setDeleteError("");
       setSaveError("");
@@ -368,7 +373,7 @@ export default function ContactsPage() {
             phones,
             website: website || null,
             tags: [],
-            custom_fields: {},
+            ...companyRequisitesPatch(data, inn),
           });
           setCompanyCursors([null]);
           await queryClient.invalidateQueries({ queryKey: ["companies"] });
@@ -428,9 +433,9 @@ export default function ContactsPage() {
   function openContact(contact: Contact, apiContact?: ApiContact | null) {
     setSelectedContact(contact);
     setSelectedApiContact(apiContact ?? remoteContacts.data?.items.find((item) => item.id === contact.id) ?? null);
-    setSelectedCompany(null);
+    setCurrentCompany(null);
     setContactEditing(false);
-    setCompanyEditing(false);
+    setCompanyDraft(null);
     setSaveError("");
     routeToRecord("contact", contact.id);
   }
@@ -438,9 +443,9 @@ export default function ContactsPage() {
   function openCompany(company: ApiCompany) {
     setSelectedContact(null);
     setSelectedApiContact(null);
-    setSelectedCompany(company);
+    setCurrentCompany(company);
     setContactEditing(false);
-    setCompanyEditing(false);
+    setCompanyDraft(null);
     setSaveError("");
     routeToRecord("company", company.id);
   }
@@ -452,9 +457,9 @@ export default function ContactsPage() {
     setRouteSearchParams(next);
     setSelectedContact(null);
     setSelectedApiContact(null);
-    setSelectedCompany(null);
+    setCurrentCompany(null);
     setContactEditing(false);
-    setCompanyEditing(false);
+    setCompanyDraft(null);
     setSaveError("");
   }
 
@@ -562,6 +567,7 @@ export default function ContactsPage() {
           expected_version: selectedCompany.version,
           name,
           inn: inn || null,
+          ...companyRequisitesPatch(data, inn, selectedCompany),
           email: emails[0] ?? null,
           phone: phones[0] ?? null,
           emails,
@@ -571,7 +577,7 @@ export default function ContactsPage() {
         });
         if (mutationGeneration !== accessGeneration.current) return;
         updateCompanyQueryCache(updated);
-        setSelectedCompany(updated);
+        setCurrentCompany(updated);
         await queryClient.invalidateQueries({ queryKey: ["companies"] });
       } else {
         const updated: ApiCompany = {
@@ -588,12 +594,14 @@ export default function ContactsPage() {
           updated_at: new Date().toISOString(),
         };
         setDemoCompanies((items) => items.map((company) => company.id === updated.id ? updated : company));
-        setSelectedCompany(updated);
+        setCurrentCompany(updated);
       }
-      setCompanyEditing(false);
+      setCompanyDraft(null);
       setNotice("Компания обновлена");
-    } catch {
-      setSaveError("Не удалось обновить компанию. Возможно, запись уже была изменена.");
+    } catch (reason) {
+      setSaveError(reason instanceof ApiError && reason.status === 409
+        ? "Компания уже изменена. Скопируйте свои правки, обновите страницу и повторите редактирование."
+        : "Не удалось обновить компанию. Проверьте заполненные поля и повторите попытку.");
     } finally {
       setSaving(false);
     }
@@ -750,7 +758,7 @@ export default function ContactsPage() {
           <Dialog.Content id="new-client-dialog" className="dialog-content">
             <div className="dialog-header"><div><Dialog.Title>{isEmployee || view === "contacts" ? "Новый контакт" : "Новая компания"}</Dialog.Title><Dialog.Description>Запись будет доступна всей команде.</Dialog.Description></div><Dialog.Close className="icon-button" aria-label="Закрыть"><X size={20} /></Dialog.Close></div>
             <form className="form-stack" onSubmit={(event) => void createEntity(event)}>
-              {view === "contacts" ? <><label className="field"><span>Имя</span><input name="first_name" required autoFocus /></label><label className="field"><span>Фамилия</span><input name="last_name" /></label></> : <><label className="field"><span>Название</span><input name="name" required autoFocus /></label><label className="field"><span>ИНН</span><input name="inn" inputMode="numeric" pattern="(?:[0-9]{10}|[0-9]{12})" maxLength={12} /></label></>}
+              {view === "contacts" ? <><label className="field"><span>Имя</span><input name="first_name" required autoFocus /></label><label className="field"><span>Фамилия</span><input name="last_name" /></label></> : <CompanyFields canEdit={!isEmployee} />}
               <ContactPointFields kind="email" />
               <ContactPointFields kind="phone" />
               {view === "contacts" ? (isEmployee
@@ -786,7 +794,7 @@ export default function ContactsPage() {
                   {!isEmployee ? <button type="button" className="icon-button record-delete-button" aria-label="Удалить контакт" title="Удалить контакт" onClick={() => { setDeleteError(""); setDeleteConfirmOpen(true); }}><Trash2 size={16} aria-hidden="true" /></button> : null}
                 </> : null}
                 {selectedCompany && !companyEditing && !isEmployee ? <>
-                  <Button compact aria-label="Редактировать компанию" onClick={() => { setSaveError(""); setCompanyEditing(true); }}><Pencil size={15} /><span className="record-dialog__action-label">Редактировать</span></Button>
+                  <Button compact aria-label="Редактировать компанию" onClick={() => { setSaveError(""); setCompanyDraft(selectedCompany); }}><Pencil size={15} /><span className="record-dialog__action-label">Редактировать</span></Button>
                   <button type="button" className="icon-button record-delete-button" aria-label="Удалить компанию" title="Удалить компанию" onClick={() => { setDeleteError(""); setDeleteConfirmOpen(true); }}><Trash2 size={16} aria-hidden="true" /></button>
                 </> : null}
                 <Dialog.Close className="icon-button" aria-label="Закрыть"><X size={20} /></Dialog.Close>
@@ -805,14 +813,13 @@ export default function ContactsPage() {
               <div className="dialog-actions"><Button type="button" onClick={() => { setSaveError(""); setContactEditing(false); }}>Отмена</Button><Button type="submit" variant="primary" disabled={saving}>{saving ? "Сохраняем…" : "Сохранить"}</Button></div>
             </form> : null}
             {selectedCompany && companyEditing ? <form className="form-stack contact-edit-form" onSubmit={(event) => void updateCompany(event)}>
-              <label className="field"><span>Название</span><input name="name" required autoFocus defaultValue={selectedCompany.name} /></label>
-              <label className="field"><span>ИНН</span><input name="inn" inputMode="numeric" pattern="(?:[0-9]{10}|[0-9]{12})" maxLength={12} defaultValue={selectedCompany.inn ?? ""} /></label>
+              <CompanyFields key={selectedCompany.id} company={selectedCompany} canEdit={!isEmployee} />
               <ContactPointFields kind="email" defaultValues={contactPointValues(selectedCompany.email, selectedCompany.emails)} />
               <ContactPointFields kind="phone" defaultValues={contactPointValues(selectedCompany.phone, selectedCompany.phones)} />
               <label className="field"><span>Сайт</span><input name="website" type="url" defaultValue={selectedCompany.website ?? ""} placeholder="https://" /></label>
               <label className="field"><span>Теги</span><input name="tags" defaultValue={selectedCompany.tags.join(", ")} placeholder="Например: партнёр, поставщик" /></label>
               {saveError ? <p className="form-error" role="alert">{saveError}</p> : null}
-              <div className="dialog-actions"><Button type="button" onClick={() => { setSaveError(""); setCompanyEditing(false); }}>Отмена</Button><Button type="submit" variant="primary" disabled={saving}>{saving ? "Сохраняем…" : "Сохранить"}</Button></div>
+              <div className="dialog-actions"><Button type="button" onClick={() => { setSaveError(""); setCompanyDraft(null); }}>Отмена</Button><Button type="submit" variant="primary" disabled={saving}>{saving ? "Сохраняем…" : "Сохранить"}</Button></div>
             </form> : null}
             {selectedContact && !contactEditing ? <div className="record-detail-grid">
               <ContactPointDetails label="Телефоны" primary={selectedContact.phone} values={selectedContact.phones} />
@@ -828,6 +835,7 @@ export default function ContactsPage() {
             </div> : null}
             {selectedCompany && !companyEditing ? <div className="record-detail-grid">
               <div><small>ИНН</small><strong>{selectedCompany.inn ?? "Не указан"}</strong></div>
+              <CompanyRequisites company={selectedCompany} />
               <ContactPointDetails label="Телефоны" primary={selectedCompany.phone} values={selectedCompany.phones} />
               <ContactPointDetails label="Email" primary={selectedCompany.email} values={selectedCompany.emails} />
               <div className="record-detail-grid__wide"><small>Сайт</small><strong>{selectedCompany.website ?? "Не указан"}</strong></div>

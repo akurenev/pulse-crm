@@ -26,6 +26,7 @@ from app.integrations.amocrm_live import (
     make_amo_import_report_handler,
 )
 from app.integrations.channels.base import ChannelAdapter
+from app.integrations.dadata_bulk import DADATA_JOB_TYPE, make_dadata_handler
 from app.integrations.models import ChannelConnection, ChannelKind, ConnectionStatus
 from app.integrations.public_api import router as public_integrations_router
 from app.integrations.runtime import IntegrationRuntime
@@ -123,6 +124,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.integration_secret_cipher = cipher
     app.state.channel_adapter_factory = channel_factory
     app.state.amocrm_http_client = http_client
+    app.state.dadata_http_client = http_client
     app.state.attachment_storage = attachment_storage
     mail_transport = MailTransport()
     app.state.mail_transport = mail_transport
@@ -148,6 +150,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             web_push_sender=web_push_sender,
             extra_handlers={
                 **mail_runtime.registry(),
+                DADATA_JOB_TYPE: make_dadata_handler(cipher, http_client),
                 AMO_IMPORT_JOB_TYPE: make_amo_import_handler(
                     cipher=cipher,
                     http_client=http_client,

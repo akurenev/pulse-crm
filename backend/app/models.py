@@ -171,6 +171,7 @@ class Invitation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 class Company(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "companies"
     __table_args__ = (
+        sa.Index("ix_companies_workspace_inn", "workspace_id", "inn"),
         sa.Index(
             "ix_companies_workspace_deleted_created_id",
             "workspace_id",

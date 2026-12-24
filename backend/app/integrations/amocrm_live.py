@@ -30,6 +30,7 @@ from app.integrations.amo import (
     apply_import_page,
     fail_import,
 )
+from app.integrations.dadata import marked_details
 from app.integrations.identity import (
     IdentityNormalizationError,
     normalize_email_address,
@@ -813,15 +814,24 @@ class PulseAmoWriter(ImportEntityWriter):
         user_mapping: Mapping[str, str],
     ) -> uuid.UUID:
         del user_mapping
-        model = await _scoped_existing(session, Company, workspace_id, existing_internal_id)
-        if model is None:
-            model = Company(workspace_id=workspace_id, name="")
-            session.add(model)
+        inn = _amo_company_inn(entity.data)
         fields = await _custom_field_values(
             session, workspace_id, "company", entity.data.get("custom_fields_values")
         )
+        model = await _scoped_existing(
+            session, Company, workspace_id, existing_internal_id, for_update=True
+        )
+        if model is None:
+            model = Company(workspace_id=workspace_id, name="")
+            session.add(model)
+        elif inn and model.inn == inn:
+            # DaData details belong to this taxpayer, independent of amoCRM's own fields.
+            retained = marked_details(model.custom_fields)
+            if retained:
+                fields.update(retained)
+                fields["dadata_fields"] = list(retained)
         model.name = _required_text(entity.data.get("name"), "Компания amoCRM")[:240]
-        model.inn = _amo_company_inn(entity.data)
+        model.inn = inn
         model.phones = _all_amo_field_values(entity.data, "PHONE", max_length=64)
         model.emails = _all_amo_field_values(entity.data, "EMAIL", max_length=320)
         model.phone = model.phones[0] if model.phones else None
@@ -1360,7 +1370,7 @@ async def _scoped_existing(
         model_type.workspace_id == workspace_id,
     )
     if for_update:
-        query = query.with_for_update()
+        query = query.with_for_update().execution_options(populate_existing=True)
     return await session.scalar(query)
 
 
