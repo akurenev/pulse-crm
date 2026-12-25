@@ -356,10 +356,15 @@ async def test_manual_record_access_requires_server_and_fresh_owner_opt_in(
         )
         db.add(person)
         await db.commit()
+    client.base_url = "https://testserver"
     result = await _call_mcp(client, headers, "search_contacts", query="Sample")
     assert "sample-contact@example.test" not in result.text
     assert result.json()["result"]["structuredContent"]["items"] == [
-        {"id": str(person.id), "name": "Sample Contact"}
+        {
+            "id": str(person.id),
+            "name": "Sample Contact",
+            "url": f"https://testserver/contacts?contact={person.id}",
+        }
     ]
     monkeypatch.setattr(get_settings(), "mcp_records_enabled", False)
     tools = (await client.post(MCP, headers=headers, json=LIST)).json()["result"]["tools"]

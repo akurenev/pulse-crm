@@ -345,7 +345,11 @@ async def test_explicit_record_consent_and_owner_revocation(
     assert "search_contacts" in {t["name"] for t in tools}
     result = await _mcp(client, access, "search_contacts")
     assert result.json()["result"]["structuredContent"]["items"] == [
-        {"id": str(contact.id), "name": "Test Client"}
+        {
+            "id": str(contact.id),
+            "name": "Test Client",
+            "url": f"{ISSUER}/contacts?contact={contact.id}",
+        }
     ]
     assert "private@example.test" not in result.text
     status = await client.get(ADMIN)
@@ -437,8 +441,15 @@ async def test_sdk_discovers_registers_and_authorizes_without_manual_token(
         http.auth = auth
         async with Client(streamable_http_client(RESOURCE, http_client=http), mode=mode) as sdk:
             tools = (await sdk.list_tools()).tools
-            assert len(tools) == 11
+            assert len(tools) == 13
             assert all(t.meta and "securitySchemes" in t.meta for t in tools)
+            for name, arguments in [
+                ("manager_summary", {"window": "older"}),
+                ("data_quality", {"issue": "duplicate_contacts"}),
+                ("pipeline_risks", {"window": "all"}),
+            ]:
+                review = await sdk.call_tool(name, arguments)
+                assert not review.is_error and review.structured_content
             await auth.refresh()
             result = await sdk.call_tool("list_problem_deals", {"reason": "overdue"})
             assert result.structured_content and result.structured_content["items"] == []

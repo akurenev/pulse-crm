@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.integrations.models import PurchaseSchedule, PurchaseScheduleStatus
 from app.models import Contact, Deal, Pipeline, Stage, StageType, Task, TaskStatus
+from app.services.mcp_scope import DealWindow, created, inactivity
 
 MIN_GROUP = 5
 # Currency is user-controlled, including on imported deals. Never echo arbitrary codes.
@@ -52,7 +53,9 @@ async def sales_summary(db: AsyncSession, workspace_id: uuid.UUID, now: datetime
     middle = (end - timedelta(days=1)).replace(day=1)
     start = (middle - timedelta(days=1)).replace(day=1)
     month = sa.case(
-        (Deal.created_at < middle, start.strftime("%Y-%m")), else_=middle.strftime("%Y-%m")
+        (created() < middle, start.strftime("%Y-%m")),
+        (created() < end, middle.strftime("%Y-%m")),
+        else_=end.strftime("%Y-%m"),
     )
     currency = sa.case(
         (
@@ -67,7 +70,7 @@ async def sales_summary(db: AsyncSession, workspace_id: uuid.UUID, now: datetime
     # A single snapshot keeps counts and budgets consistent during concurrent changes.
     deals = (
         sa.select(month.label("month"), Stage.stage_type, currency.label("currency"), Deal.amount)
-        .where(deal_scope(workspace_id), Deal.created_at >= start, Deal.created_at < end)
+        .where(deal_scope(workspace_id), created() >= start, created() <= now)
         .subquery()
     )
     group_by = (deals.c.month, deals.c.stage_type, deals.c.currency)
@@ -81,7 +84,7 @@ async def sales_summary(db: AsyncSession, workspace_id: uuid.UUID, now: datetime
     )
     grouped = result.all()
     cohorts = []
-    for first_day in (start, middle):
+    for first_day in (start, middle, end):
         key = first_day.strftime("%Y-%m")
         counts = dict.fromkeys(StageType, 0)
         budgets = {}
@@ -109,15 +112,17 @@ async def sales_summary(db: AsyncSession, workspace_id: uuid.UUID, now: datetime
         )
     return {
         **_report(
-            "Продажи за два полных месяца",
+            "Продажи за два полных месяца и текущий неполный",
             now,
-            "Сделки из активных воронок по месяцу создания в CRM (UTC). Текущие статусы. "
+            "Сделки из активных воронок по месяцу создания (UTC, источник или Pulse "
+            "при отсутствии исходной даты). Текущие статусы. "
             "Конверсия — доля выигранных среди всех созданных в этом месяце. "
             "Бюджеты выигранных сделок могут быть неполными. Показаны только валюты "
             "из разрешённого списка с минимум пятью заполненными суммами каждая. "
             "Бюджет не подтверждает оплату.",
         ),
-        "cohorts": cohorts,
+        "cohorts": cohorts[:2],
+        "current_month_partial": cohorts[2],
     }
 
 
@@ -129,21 +134,19 @@ def open_task_scope(workspace_id: uuid.UUID) -> sa.ColumnElement[bool]:
 
 
 async def pipeline_risks(
-    db: AsyncSession, workspace_id: uuid.UUID, now: datetime
+    db: AsyncSession, workspace_id: uuid.UUID, now: datetime, args: DealWindow | None = None
 ) -> dict[str, Any]:
     now = now.astimezone(UTC)
+    args = args or DealWindow()
     buckets = ("last_7d", "over_7_to_30d", "over_30d")
-    age = sa.case(
-        (Deal.last_activity_at < now - timedelta(days=30), buckets[2]),
-        (Deal.last_activity_at < now - timedelta(days=7), buckets[1]),
-        else_=buckets[0],
+    age = inactivity(now)
+    scope = sa.and_(
+        deal_scope(workspace_id),
+        Stage.stage_type == StageType.open,
+        args.condition(workspace_id, now),
     )
     has_task = sa.exists().where(open_task_scope(workspace_id), Task.deal_id == Deal.id)
-    deals = (
-        sa.select(age.label("age"), has_task.label("has_task"))
-        .where(deal_scope(workspace_id), Stage.stage_type == StageType.open)
-        .subquery()
-    )
+    deals = sa.select(age.label("age"), has_task.label("has_task")).where(scope).subquery()
     rows = await db.execute(
         sa.select(deals.c.age, deals.c.has_task, sa.func.count().label("quantity")).group_by(
             deals.c.age, deals.c.has_task
@@ -156,21 +159,46 @@ async def pipeline_risks(
         counts[row.age]["with_open_task" if row.has_task else "without_open_task"] = _count(
             row.quantity
         )
+    budgets = await db.execute(
+        sa.select(Deal.currency, sa.func.sum(Deal.amount).label("budget"))
+        .where(
+            scope,
+            Deal.last_activity_at < now - timedelta(days=7),
+            Deal.currency.in_(CURRENCIES),
+            Deal.amount.is_not(None),
+        )
+        .group_by(Deal.currency)
+        .having(sa.func.count() >= MIN_GROUP)
+    )
     return {
         **_report(
             "Риски по открытым сделкам",
             now,
             "Открытые сделки активных воронок по сроку без активности (до 7 суток включительно, "
             "свыше 7 до 30 включительно, свыше 30) и наличию хотя бы одной открытой задачи "
-            "по сделке, включая просроченные.",
+            "по сделке, включая просроченные. Бюджет сделок без активности свыше 7 суток "
+            "по валютам с минимум пятью известными суммами. Возможны пропуски. Оплата "
+            "и убытки неизвестны.",
         ),
+        "period": args.period(now),
         "by_inactivity": counts,
+        "inactive_budget_by_currency": {r.currency: format(r.budget, ".2f") for r in budgets}
+        or None,
     }
 
 
-async def task_summary(db: AsyncSession, workspace_id: uuid.UUID, now: datetime) -> dict[str, Any]:
+async def task_summary(
+    db: AsyncSession, workspace_id: uuid.UUID, now: datetime, args: DealWindow | None = None
+) -> dict[str, Any]:
     now = now.astimezone(UTC)
     week = timedelta(days=7)
+    args = args or DealWindow()
+    selected = sa.exists().where(
+        Deal.workspace_id == workspace_id,
+        Deal.id == Task.deal_id,
+        args.condition(workspace_id, now),
+    )
+    standalone = args.window != "older" and args.origin == "all"
     due = Task.due_at
     counts = await db.execute(
         sa.select(
@@ -178,16 +206,21 @@ async def task_summary(db: AsyncSession, workspace_id: uuid.UUID, now: datetime)
             sa.func.count().filter(due >= now - week, due < now).label("overdue_up_to_7d"),
             sa.func.count().filter(due.between(now, now + week)).label("due_next_7d"),
             sa.func.count().filter(due > now + week).label("due_later"),
-        ).where(open_task_scope(workspace_id))
+        ).where(
+            open_task_scope(workspace_id),
+            sa.or_(selected, Task.deal_id.is_(None) if standalone else sa.false()),
+        )
     )
     return {
         **_report(
             "Сроки открытых задач",
             now,
-            "Все открытые задачи пространства, включая задачи с удалёнными связями. "
+            "Открытые задачи по дате создания связанной сделки, включая удалённые сделки. "
             "Просрочка свыше 7 суток, просрочка "
             "до 7 суток включительно, срок от текущего момента до 7 суток включительно или позже.",
         ),
+        "period": args.period(now),
+        "includes_tasks_without_deal": standalone,
         "by_due_date": {key: _count(value) for key, value in counts.mappings().one().items()},
     }
 

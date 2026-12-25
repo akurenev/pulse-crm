@@ -14,6 +14,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.integrations.models import ExternalEntityMap, ImportJob, ImportStatus
+from app.models import Deal
 
 AMO_IMPORT_SEQUENCE = (
     "pipelines",
@@ -45,6 +46,16 @@ class AmoEntity:
     external_id: str
     data: Mapping[str, Any]
     source_updated_at: datetime | None = None
+
+    def deal_created_at(self) -> datetime | None:
+        stamp = self.data.get("created_at")
+        if (
+            self.entity_type == "deals"
+            and type(stamp) is int
+            and 0 < stamp <= datetime.now(UTC).timestamp()
+        ):
+            return datetime.fromtimestamp(stamp, tz=UTC)
+        return None
 
     def fingerprint(self) -> str:
         canonical = json.dumps(
@@ -183,10 +194,15 @@ async def apply_import_page(
         "would_create": 0,
         "would_update": 0,
     }
+    # Replaying unchanged leads through the full writer would overwrite local
+    # edits. Backfill only the missing metadata, leaving activity/version intact.
+    dates: dict[uuid.UUID, datetime] = {}
     for entity in page.entities:
         mapping = existing_maps.get(entity.external_id)
         fingerprint = entity.fingerprint()
         if mapping is not None and mapping.fingerprint == fingerprint:
+            if (stamp := entity.deal_created_at()) is not None:
+                dates[mapping.internal_id] = stamp
             counters["unchanged"] += 1
             continue
         if job.dry_run:
@@ -220,6 +236,27 @@ async def apply_import_page(
             mapping.source_updated_at = entity.source_updated_at
             mapping.fingerprint = fingerprint
             counters["updated"] += 1
+
+    if dates:
+        missing = sa.and_(
+            Deal.workspace_id == job.workspace_id,
+            Deal.deleted_at.is_(None),
+            Deal.id.in_(dates.keys()),
+            Deal.source_created_at.is_(None),
+        )
+        if job.dry_run:
+            changed = await session.scalar(sa.select(sa.func.count()).where(missing)) or 0
+        else:
+            updated = await session.scalars(
+                sa.update(Deal)
+                .where(missing)
+                .values(source_created_at=sa.case(dates, value=Deal.id), updated_at=Deal.updated_at)
+                .returning(Deal.id)
+                .execution_options(synchronize_session=False)
+            )
+            changed = len(updated.all())
+        counters["unchanged"] -= changed
+        counters["would_update" if job.dry_run else "updated"] += changed
 
     job.status = ImportStatus.succeeded if page.next_cursor is None else ImportStatus.running
     job.cursor = dict(page.next_cursor or {})

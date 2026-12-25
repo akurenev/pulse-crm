@@ -17,6 +17,7 @@ from app.integrations.amocrm_live import (
     AmoV4Client,
     PulseAmoWriter,
     _amo_company_inn,
+    _as_utc,
     _tags,
     make_amo_import_handler,
     make_amo_import_report_handler,
@@ -424,6 +425,7 @@ async def test_workspace_writer_imports_full_domain_and_reruns_without_duplicate
             "status_id": 100,
             "responsible_user_id": 7,
             "price": 125000,
+            "created_at": 1609459200,
             "custom_fields_values": [{"field_id": 501, "values": [{"value": "A-001"}]}],
             "_embedded": {
                 "companies": [{"id": 20}],
@@ -493,6 +495,8 @@ async def test_workspace_writer_imports_full_domain_and_reruns_without_duplicate
         assert contact.tags == ["VIP"]
         assert await db.scalar(sa.select(sa.func.count()).select_from(ContactPoint)) == 1
         assert deal.company_id == company.id
+        assert deal.source_created_at is not None
+        assert _as_utc(deal.source_created_at) == datetime(2021, 1, 1, tzinfo=UTC)
         assert deal.assignee_id == owner.id
         assert deal.tags == ["Оптовая"]
         assert deal.custom_fields == {"amo_501": "A-001"}
@@ -573,6 +577,22 @@ async def test_workspace_writer_imports_full_domain_and_reruns_without_duplicate
         assert company_backfill.updated == 1
         await db.refresh(company)
         assert company.inn == "0000000000"
+
+        deal.source_created_at = None
+        deal.title = "Local change"
+        await db.commit()
+        await db.refresh(deal)
+        prior = (deal.updated_at, deal.last_activity_at, deal.version)
+        repair = await apply("deals", [AmoEntity("deals", "40", deal_data)])
+        await db.commit()
+        assert repair.updated == 1 and repair.unchanged == 0
+        await db.refresh(deal)
+        assert deal.source_created_at is not None
+        assert _as_utc(deal.source_created_at) == datetime(2021, 1, 1, tzinfo=UTC)
+        assert deal.title == "Local change"
+        assert (deal.updated_at, deal.last_activity_at, deal.version) == prior
+        repeated = await apply("deals", [AmoEntity("deals", "40", deal_data)])
+        assert repeated.unchanged == 1 and repeated.updated == 0
 
         updated_data = {
             **deal_data,

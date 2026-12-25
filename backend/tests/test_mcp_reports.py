@@ -141,6 +141,8 @@ async def test_sales_months_are_utc_cohorts_and_small_groups_cannot_be_subtracte
         await db.flush()
         report = await sales_summary(db, own.id, NOW.astimezone(timezone(timedelta(hours=5))))
         _check_metadata(report, own)
+        assert report["current_month_partial"]["month"] == "2026-01"
+        assert report["current_month_partial"]["created"] is None
         assert report["cohorts"] == [
             {
                 "month": "2025-11",

@@ -449,6 +449,7 @@ class Deal(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     assignee_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID_TYPE, sa.ForeignKey("users.id", ondelete="SET NULL")
     )
+    source_created_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     source_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID_TYPE, sa.ForeignKey("sources.id", ondelete="SET NULL")
     )
