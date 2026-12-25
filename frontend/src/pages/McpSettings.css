@@ -1,0 +1,26 @@
+.mcp-value {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-soft);
+}
+
+.mcp-value > div { flex: 1 1 230px; min-width: 0; }
+.mcp-value strong { font-size: 12px; }
+.mcp-value code { display: block; margin-top: 3px; font-size: 12px; overflow-wrap: anywhere; user-select: all; }
+.mcp-value [role="alert"] { width: 100%; }
+.mcp-token .mcp-value { border-color: #99dfb8; background: #f0fbf5; color: #12683e; }
+.mcp-token .integration-settings__actions { justify-content: space-between; }
+.mcp-method { padding-top: 16px; border-top: 1px solid var(--border); gap: 10px; }
+.mcp-method code { overflow-wrap: anywhere; }
+.mcp-connection { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.mcp-connection > div { overflow-wrap: anywhere; }
+.mcp-connection strong { font-weight: 650; }
+
+@media (max-width: 640px) {
+  .mcp-value .button, .mcp-connection > .button { width: 100%; min-height: 44px; }
+}

@@ -122,6 +122,81 @@ class Membership(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     version: Mapped[int] = mapped_column(sa.Integer, default=1, nullable=False)
 
 
+class McpGrant(Base):
+    """One manual MCP credential per membership. Record access requires explicit opt-in."""
+
+    __tablename__ = "mcp_grants"
+
+    membership_id: Mapped[uuid.UUID] = mapped_column(
+        UUID_TYPE, sa.ForeignKey("memberships.id", ondelete="CASCADE"), primary_key=True
+    )
+    token_hash: Mapped[str] = mapped_column(sa.String(64), unique=True, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    records_read: Mapped[bool] = mapped_column(
+        sa.Boolean, default=False, server_default=sa.false(), nullable=False
+    )
+
+
+class McpOAuthClient(Base):
+    __tablename__ = "mcp_oauth_clients"
+
+    id: Mapped[str] = mapped_column(sa.String(43), primary_key=True)
+    issuer: Mapped[str] = mapped_column(sa.String(255), nullable=False)
+    redirect_uri: Mapped[str] = mapped_column(sa.String(1024), nullable=False)
+    scope: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    auth_method: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    allow_refresh: Mapped[bool] = mapped_column(sa.Boolean, nullable=False)
+    authorized: Mapped[bool] = mapped_column(sa.Boolean, default=False, nullable=False)
+    secret_hash: Mapped[str | None] = mapped_column(sa.String(64))
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        default=utcnow,
+        server_default=sa.func.now(),
+        nullable=False,
+        index=True,
+    )
+
+
+class McpOAuthGrant(UUIDPrimaryKeyMixin, Base):
+    __tablename__ = "mcp_oauth_grants"
+
+    membership_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID_TYPE, sa.ForeignKey("memberships.id", ondelete="CASCADE"), index=True
+    )
+    client_id: Mapped[str] = mapped_column(
+        sa.String(43),
+        sa.ForeignKey("mcp_oauth_clients.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    resource: Mapped[str] = mapped_column(sa.String(320), nullable=False)
+    scope: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    flow_hash: Mapped[str | None] = mapped_column(sa.String(64), unique=True)
+    state: Mapped[str | None] = mapped_column(sa.String(2048))
+    challenge: Mapped[str] = mapped_column(sa.String(43), nullable=False)
+    code_hash: Mapped[str | None] = mapped_column(sa.String(64), unique=True)
+    access_hash: Mapped[str | None] = mapped_column(sa.String(64), unique=True)
+    access_expires_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, index=True
+    )
+
+
+class McpOAuthRefresh(Base):
+    __tablename__ = "mcp_oauth_refresh"
+
+    token_hash: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    grant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID_TYPE,
+        sa.ForeignKey("mcp_oauth_grants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    used: Mapped[bool] = mapped_column(
+        sa.Boolean, default=False, server_default=sa.false(), nullable=False
+    )
+
+
 class Session(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "sessions"
     __table_args__ = (
@@ -374,6 +449,7 @@ class Deal(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     assignee_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID_TYPE, sa.ForeignKey("users.id", ondelete="SET NULL")
     )
+    source_created_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     source_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID_TYPE, sa.ForeignKey("sources.id", ondelete="SET NULL")
     )

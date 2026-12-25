@@ -996,6 +996,8 @@ class PulseAmoWriter(ImportEntityWriter):
         model.custom_fields = await _custom_field_values(
             session, workspace_id, "deal", entity.data.get("custom_fields_values")
         )
+        if model.source_created_at is None:
+            model.source_created_at = entity.deal_created_at()
         updated_at = entity.source_updated_at
         if updated_at is not None:
             model.last_activity_at = updated_at

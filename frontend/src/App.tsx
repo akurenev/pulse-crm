@@ -15,11 +15,13 @@ const ActivityPage = lazy(() => import("./pages/ActivityPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 const LoginPage = lazy(() => import("./pages/LoginPage"));
 const AcceptInvitationPage = lazy(() => import("./pages/AcceptInvitationPage"));
+const McpConsentPage = lazy(() => import("./pages/McpConsentPage"));
 
 const loadingFallback = <div className="route-loading" role="status">Загружаем рабочее пространство…</div>;
 
 export default function App() {
   const { status } = useAuth();
+  const location = useLocation();
   return (
     <>
       <Suspense fallback={loadingFallback}>
@@ -27,6 +29,7 @@ export default function App() {
           <Route path="/login" element={<LoginPage />} />
           <Route path="/accept-invitation" element={<AcceptInvitationPage />} />
           <Route element={<AuthGate />}>
+            <Route path="mcp/consent" element={<McpConsentPage />} />
             <Route element={<AppShell />}>
               <Route index element={<DashboardPage />} />
               <Route path="deals" element={<DealsPage />} />
@@ -40,7 +43,7 @@ export default function App() {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </Suspense>
-      <PwaInstallPrompt enabled={status === "authenticated"} />
+      <PwaInstallPrompt enabled={status === "authenticated" && location.pathname !== "/mcp/consent"} />
     </>
   );
 }

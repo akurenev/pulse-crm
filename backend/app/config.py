@@ -43,6 +43,10 @@ class Settings(BaseSettings):
     # switch off by default prevents a future route or UI control from
     # accidentally enabling bulk extraction.
     crm_export_enabled: bool = False
+    mcp_enabled: bool = False
+    mcp_records_enabled: bool = False
+    mcp_oauth_issuer: str = ""
+    mcp_oauth_redirect_uris: list[str] = Field(default_factory=list)
     # Continued cursor traversal is intentionally bounded.  The first page of
     # every list remains free so normal dashboards and polling are unaffected;
     # only follow-up pages consume this per-user, per-resource budget.
@@ -65,6 +69,34 @@ class Settings(BaseSettings):
     s3_bucket: str | None = None
     s3_access_key_id: str | None = None
     s3_secret_access_key: str | None = None
+
+    @model_validator(mode="after")
+    def validate_mcp(self) -> Settings:
+        if bool(self.mcp_oauth_issuer) != bool(self.mcp_oauth_redirect_uris):
+            raise ValueError("Configure MCP OAuth issuer and redirect URIs together")
+        if self.mcp_oauth_issuer:
+            # Only literal HTTPS origins and callback paths, no wildcard or URL rewriting.
+            host = r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)*(?::[1-9][0-9]{0,4})?"
+            if len(self.mcp_oauth_issuer) > 255 or not re.fullmatch(host, self.mcp_oauth_issuer):
+                raise ValueError(
+                    "MCP OAuth issuer must be an HTTPS origin without a trailing slash"
+                )
+            origin = urlsplit(self.mcp_oauth_issuer)
+            if origin.hostname not in self.allowed_hosts or (origin.port or 443) > 65535:
+                raise ValueError("Include the MCP issuer host in PULSE_ALLOWED_HOSTS")
+            for uri in self.mcp_oauth_redirect_uris:
+                if (
+                    len(uri) > 1024
+                    or not re.fullmatch(host + r"/[A-Za-z0-9_./~-]*", uri)
+                    or any(part in {".", ".."} for part in urlsplit(uri).path.split("/"))
+                    or (urlsplit(uri).port or 443) > 65535
+                ):
+                    raise ValueError("Use exact HTTPS MCP OAuth callback URLs")
+        return self
+
+    @property
+    def mcp_oauth_enabled(self) -> bool:
+        return self.mcp_enabled and bool(self.mcp_oauth_issuer and self.mcp_oauth_redirect_uris)
 
     @model_validator(mode="after")
     def validate_production_secrets(self) -> Settings:
