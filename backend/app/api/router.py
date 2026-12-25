@@ -8,6 +8,7 @@ from app.integrations import (
     consents_api,
     dadata_api,
     dadata_bulk,
+    mcp_api,
     operations_api,
     subscription_import_api,
 )
@@ -29,6 +30,7 @@ api_router.include_router(admin_api.router)
 api_router.include_router(amocrm_api.router)
 api_router.include_router(dadata_api.router)
 api_router.include_router(dadata_bulk.router)
+api_router.include_router(mcp_api.router)
 api_router.include_router(operations_api.router)
 api_router.include_router(subscription_import_api.router)
 api_router.include_router(mail_api.router)

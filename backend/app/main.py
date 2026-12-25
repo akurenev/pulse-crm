@@ -6,7 +6,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 import httpx
 import sqlalchemy as sa
@@ -27,6 +27,8 @@ from app.integrations.amocrm_live import (
 )
 from app.integrations.channels.base import ChannelAdapter
 from app.integrations.dadata_bulk import DADATA_JOB_TYPE, make_dadata_handler
+from app.integrations.mcp_oauth import router as mcp_oauth_router
+from app.integrations.mcp_server import create_mcp_manager
 from app.integrations.models import ChannelConnection, ChannelKind, ConnectionStatus
 from app.integrations.public_api import router as public_integrations_router
 from app.integrations.runtime import IntegrationRuntime
@@ -166,7 +168,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.integration_runtime = runtime
     app.state.job_supervisor = runtime.supervisor if runtime else None
     try:
-        yield
+        async with AsyncExitStack() as stack:
+            if settings.mcp_enabled:
+                app.state.mcp_manager = create_mcp_manager()
+                await stack.enter_async_context(app.state.mcp_manager.run())
+            yield
     finally:
         if runtime is not None:
             await runtime.stop()
@@ -203,7 +209,11 @@ def create_app() -> FastAPI:
             raise
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
         response.headers["X-Request-ID"] = request_id
-        if request.url.path.startswith("/api/"):
+        if request.url.path.startswith(("/api/v1/mcp", "/mcp/consent", "/login")):
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+            response.headers["X-Frame-Options"] = "DENY"
+        if request.url.path.startswith(("/api/", "/mcp/consent", "/.well-known/oauth-")):
             # Authenticated CRM responses can contain personal data.  They
             # must not be retained by browsers or intermediary caches.
             response.headers["Cache-Control"] = "no-store"
@@ -222,6 +232,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health_router)
     app.include_router(api_router)
+    app.include_router(mcp_oauth_router)
     app.include_router(public_integrations_router)
 
     static_dir = settings.static_dir

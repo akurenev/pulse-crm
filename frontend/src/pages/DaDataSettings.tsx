@@ -5,6 +5,7 @@ import { useState, type FormEvent } from "react";
 import { Button } from "../components/Button";
 import { api, remoteEnabled } from "../lib/api";
 import { dadataConnectionQuery, dadataError, dadataMessage, type DaDataConnection } from "../lib/dadata";
+import "./IntegrationSettings.css";
 import "./DaDataSettings.css";
 
 const adminPath = "/admin/integrations/dadata";
@@ -38,7 +39,7 @@ export function DaDataSettings() {
   const configured = connection.data?.configured;
 
   return (
-    <section className="dadata-settings" aria-labelledby="dadata-title">
+    <section className="integration-settings" aria-labelledby="dadata-title">
       <header>
         <span className="import-panel__icon"><Building2 size={25} /></span>
         <div>
@@ -54,7 +55,7 @@ export function DaDataSettings() {
       {!remoteEnabled ? (
         <p>Подключение DaData и массовое заполнение доступны после подключения CRM к серверу.</p>
       ) : connection.isError ? (
-        <div className="dadata-settings__actions">
+        <div className="integration-settings__actions">
           <span role="alert">Не удалось проверить подключение DaData.</span>
           <Button compact onClick={() => void connection.refetch()}>Повторить</Button>
         </div>
@@ -119,7 +120,7 @@ function ConnectionSettings({ connection }: { connection: DaDataConnection }) {
             <input type="password" name="api_key" required disabled={saving} autoComplete="new-password" placeholder="Вставьте API-ключ" />
           </label>
           <p>Скопируйте API-ключ из личного кабинета DaData. CRM проверит ключ и сохранит его на сервере в зашифрованном виде.</p>
-          <div className="dadata-settings__actions">
+          <div className="integration-settings__actions">
             <Button type="submit" variant="primary" disabled={saving}>
               <Check size={16} />{saving ? "Проверяем ключ…" : "Проверить и сохранить"}
             </Button>
@@ -130,7 +131,7 @@ function ConnectionSettings({ connection }: { connection: DaDataConnection }) {
       {mode === "disconnect" && (
         <>
           <p>Удалить API-ключ DaData? Поиск по ИНН и массовое заполнение станут недоступны. Сохранённые реквизиты останутся в карточках.</p>
-          <div className="dadata-settings__actions">
+          <div className="integration-settings__actions">
             <Button variant="danger" disabled={saving} onClick={() => void save(null)}>{saving ? "Отключаем…" : "Удалить ключ"}</Button>
             {cancel}
           </div>
@@ -138,7 +139,7 @@ function ConnectionSettings({ connection }: { connection: DaDataConnection }) {
       )}
       {mode === "view" && (
         <>
-          <div className="dadata-settings__actions">
+          <div className="integration-settings__actions">
             <Button compact onClick={() => edit("edit")}><KeyRound size={15} />Заменить ключ</Button>
             <Button compact variant="ghost" onClick={() => edit("disconnect")}>Отключить</Button>
           </div>
@@ -189,11 +190,11 @@ function BulkSettings({ version }: { version: number }) {
   }
 
   return (
-    <section className="dadata-settings__bulk" aria-labelledby="dadata-bulk-title">
+    <section className="integration-settings__section dadata-settings__bulk" aria-labelledby="dadata-bulk-title">
       <h4 id="dadata-bulk-title">Массовое заполнение реквизитов</h4>
       <p>CRM заполнит пустые поля в карточках компаний и ИП. Из DaData можно получить полное наименование, КПП, ОГРН или ОГРНИП, адрес, основной ОКВЭД и статус. Названия карточек и заполненные поля сохранятся.</p>
       {query.isPending ? <p role="status">Проверяем последний запуск…</p> : query.isError ? (
-        <div className="dadata-settings__actions">
+        <div className="integration-settings__actions">
           <span role="alert">Не удалось загрузить статус заполнения.</span>
           <Button compact onClick={() => void query.refetch()}>Обновить</Button>
         </div>
@@ -211,7 +212,7 @@ function BulkSettings({ version }: { version: number }) {
           {preview.eligible > 0 && job && job.status !== "succeeded" && (
             <p>Новый запуск заменит предыдущий. Чтобы продолжить с места остановки, нажмите «Отмена», затем «Продолжить».</p>
           )}
-          <div className="dadata-settings__actions">
+          <div className="integration-settings__actions">
             {preview.eligible > 0 && (
               <Button variant="primary" disabled={busy} onClick={() => void run("start")}>
                 <Play size={15} />{busy ? "Запускаем…" : "Заполнить реквизиты"}
@@ -224,7 +225,7 @@ function BulkSettings({ version }: { version: number }) {
         <>
           {job && <BulkResult job={job} />}
           {!job && <p>Проверка компаний проходит в CRM без запросов к DaData.</p>}
-          <div className="dadata-settings__actions">
+          <div className="integration-settings__actions">
             {job?.status === "running" ? (
               <Button disabled={busy} onClick={() => void run("stop")}><Pause size={15} />Приостановить</Button>
             ) : (

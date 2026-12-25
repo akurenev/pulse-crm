@@ -15,6 +15,8 @@ from app.config import Settings, get_settings
 from app.db import get_session
 from app.models import (
     Invitation,
+    McpGrant,
+    McpOAuthGrant,
     Membership,
     Pipeline,
     RealtimeEvent,
@@ -473,6 +475,12 @@ async def update_user(
     ).scalar_one_or_none()
     if updated_membership is None:
         raise _user_version_conflict()
+    if role_changed and requested_role != Role.owner:
+        # Restoring the owner role must not resurrect a delegated credential.
+        await db.execute(sa.delete(McpGrant).where(McpGrant.membership_id == membership.id))
+        await db.execute(
+            sa.delete(McpOAuthGrant).where(McpOAuthGrant.membership_id == membership.id)
+        )
     if normalized_name is not None:
         user.full_name = normalized_name
 

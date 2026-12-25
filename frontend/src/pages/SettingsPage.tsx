@@ -66,6 +66,7 @@ import type {
 } from "../types/api";
 import type { Pipeline } from "../types/crm";
 import { DaDataSettings } from "./DaDataSettings";
+import { McpSettings } from "./McpSettings";
 
 const DEMO_NOW = "2026-08-28T08:00:00+05:00";
 
@@ -130,7 +131,11 @@ export default function SettingsPage() {
           <Tabs.Content value="pipelines"><PipelinesPanel currentPipeline={pipeline} dealsCount={deals.length} /></Tabs.Content>
           <Tabs.Content value="users"><InviteUsersPanel /></Tabs.Content>
           <Tabs.Content value="channels"><ChannelsPanel pipelines={pipelines} currentPipelineId={pipeline.id} routingLoading={loading} /></Tabs.Content>
-          <Tabs.Content value="integrations"><SettingsHeading title="Интеграции" /><DaDataSettings /></Tabs.Content>
+          <Tabs.Content value="integrations">
+            <SettingsHeading title="Интеграции" description="Подключения к внешним сервисам" />
+            <DaDataSettings />
+            <McpSettings />
+          </Tabs.Content>
           <Tabs.Content value="notifications"><NotificationsPanel pipelines={pipelines} /></Tabs.Content>
           <Tabs.Content value="import"><ImportPanel /></Tabs.Content>
         </div>
@@ -1459,8 +1464,8 @@ function userRoleLabel(role: ApiUser["role"]): string {
   return "Без роли";
 }
 
-function SettingsHeading({ title, action, actionControls, actionExpanded, actionDisabled = false, mobileFab = false, onAction }: { title: string; action?: string; actionControls?: string; actionExpanded?: boolean; actionDisabled?: boolean; mobileFab?: boolean; onAction?: (event: ReactMouseEvent<HTMLButtonElement>) => void }) {
-  return <header className={`settings-heading${mobileFab ? " settings-heading--mobile-fab" : ""}`}><div><h2>{title}</h2><p>Изменения применяются ко всей компании.</p></div>{action ? <Button variant="primary" aria-controls={actionControls} aria-expanded={actionExpanded} disabled={actionDisabled} onClick={onAction}><Plus size={16} /> {action}</Button> : null}</header>;
+function SettingsHeading({ title, description = "Изменения применяются ко всей компании.", action, actionControls, actionExpanded, actionDisabled = false, mobileFab = false, onAction }: { title: string; description?: string; action?: string; actionControls?: string; actionExpanded?: boolean; actionDisabled?: boolean; mobileFab?: boolean; onAction?: (event: ReactMouseEvent<HTMLButtonElement>) => void }) {
+  return <header className={`settings-heading${mobileFab ? " settings-heading--mobile-fab" : ""}`}><div><h2>{title}</h2><p>{description}</p></div>{action ? <Button variant="primary" aria-controls={actionControls} aria-expanded={actionExpanded} disabled={actionDisabled} onClick={onAction}><Plus size={16} /> {action}</Button> : null}</header>;
 }
 function SettingsEditor({ id, title, icon, onCancel, children }: { id?: string; title: string; icon: ReactNode; onCancel: () => void; children: ReactNode }) {
   const generatedTitleId = useId();

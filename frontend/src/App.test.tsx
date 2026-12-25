@@ -43,6 +43,12 @@ function renderApp(initialEntry: string) {
 }
 
 describe("authentication routing", () => {
+  it("returns to MCP consent after login without carrying parameters", async () => {
+    renderApp("/mcp/consent?client=ignored#ignored");
+    await waitFor(() => expect(screen.getByRole("status", { name: "Маршрут входа" }).textContent)
+      .toBe("/login|/mcp/consent"));
+  });
+
   it("preserves a protected deep link while redirecting an expired session to login", async () => {
     renderApp("/deals?deal=deal-123");
 

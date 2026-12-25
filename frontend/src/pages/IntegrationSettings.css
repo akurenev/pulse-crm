@@ -1,0 +1,36 @@
+.integration-settings {
+  max-width: 820px;
+  margin-top: 24px;
+  padding: 22px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  font-size: 13px;
+}
+
+.integration-settings, .integration-settings form, .integration-settings__section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+
+.integration-settings > header, .integration-settings__actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.integration-settings > header > div { flex: 1 1 180px; }
+.integration-settings h3 { margin: 0 0 3px; font-size: 16px; font-weight: 680; }
+.integration-settings h4 { margin: 0; font-size: 15px; font-weight: 650; }
+.integration-settings p:not(.form-error) { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.integration-settings .field input { min-width: 0; }
+.integration-settings__actions { gap: 8px; }
+
+@media (max-width: 640px) {
+  .integration-settings { margin-top: 16px; padding: 16px; }
+  .integration-settings > header { gap: 10px; }
+  .integration-settings .import-panel__icon { width: 42px; height: 42px; }
+  .integration-settings__actions .button { flex: 1 0 auto; min-height: 44px; max-width: 100%; padding-inline: 10px; }
+}

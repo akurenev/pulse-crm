@@ -82,6 +82,7 @@ describe("SettingsPage integrations", () => {
     expect(screen.getByRole("heading", { name: "DaData" })).toBeInTheDocument();
     expect(screen.getByText(/доступны после подключения CRM к серверу/)).toBeInTheDocument();
     expect(screen.queryByLabelText("API-ключ DaData")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /MCP/ })).not.toBeInTheDocument();
   });
 });
 
