@@ -1,32 +1,31 @@
 # Руководство администратора Pulse CRM
 
-Это руководство относится к deploy-ready MVP `v0.1.0`: код приложения,
-миграции, фоновые задания и production-контейнер реализованы, но сам репозиторий
-не означает, что конкретный production-контур уже создан. Развёртывание в
-Timeweb описано в [production runbook](runbooks/timeweb-production.md).
+Для рабочего сервера подготовьте HTTPS, PostgreSQL и приватное
+S3-совместимое хранилище. См. [параметры контейнера](../README.md#развёртывание-на-сервере)
+и [пример развёртывания на Timeweb](runbooks/timeweb-production.md).
 
 > [!IMPORTANT]
-> Репозиторий публичный. Все домены, UUID и реквизиты ниже — плейсхолдеры.
-> Фактические connection strings, IP, имена бакетов/сетей, OAuth secrets и
-> token должны храниться только в закрытых variables соответствующего контура.
+> В примерах используются тестовые значения. Храните секреты в защищённом
+> хранилище и передавайте их приложению при запуске. Не включайте их в образ,
+> логи, снимки экрана или обращения в поддержку.
 
 ## 1. Первый запуск и bootstrap
 
-До первого старта задайте production-переменные из `.env.example`. Особенно
-важны отдельные случайные значения:
+Перед запуском проверьте настройки сервера.
 
-- `PULSE_SECRET_KEY` — секрет приложения не короче 32 байт;
-- `PULSE_BOOTSTRAP_TOKEN` — одноразовый token не короче 24 символов;
-- `PULSE_INTEGRATION_ENCRYPTION_KEY` — Base64 от отдельного 32-байтного ключа;
-- `PULSE_INTEGRATION_ENCRYPTION_KEY_ID` — имя активного ключа, например
-  `primary`;
-- `PULSE_WEB_PUSH_VAPID_PUBLIC_KEY`, `PULSE_WEB_PUSH_VAPID_PRIVATE_KEY` и
-  `PULSE_WEB_PUSH_VAPID_SUBJECT` — единый комплект Web Push-настроек;
-- `PULSE_DATABASE_URL` и параметры приватного S3;
-- `PULSE_COOKIE_SECURE=true`, `PULSE_JOB_RUNNER_ENABLED=true` и
-  `PULSE_ALLOWED_HOSTS='["crm.example.com"]'`.
+- Включите `PULSE_ENVIRONMENT=production`, `PULSE_COOKIE_SECURE=true`,
+  `PULSE_JOB_RUNNER_ENABLED=true` и `PULSE_RUN_MIGRATIONS=true`.
+- Задайте `PULSE_DATABASE_URL`, параметры приватного S3 и разрешённые домены
+  в `PULSE_ALLOWED_HOSTS`, например `["crm.example.com"]`.
+- Для `PULSE_SECRET_KEY` сгенерируйте случайный секрет длиной от 32 байт.
+  Для `PULSE_BOOTSTRAP_TOKEN` создайте отдельный одноразовый токен длиной
+  от 24 символов.
+- Для `PULSE_INTEGRATION_ENCRYPTION_KEY` используйте 32 случайных байта в
+  кодировке Base64. Сохраните этот ключ и его идентификатор
+  `PULSE_INTEGRATION_ENCRYPTION_KEY_ID` отдельно от базы данных.
+- Если нужны [Web Push](#pwa-web-push), укажите все три настройки VAPID.
 
-После deploy сначала проверьте:
+После запуска проверьте доступность приложения и готовность его сервисов.
 
 ```bash
 curl -fsS https://crm.example.com/health/live
@@ -66,8 +65,9 @@ PY
 При ответе `HTTP 201` владелец создан. Войдите в CRM через браузер.
 При работе через API ответ содержит `csrf_token`, а cookie `pulse_session` устанавливается как
 HttpOnly. Для изменяющих API-запросов с cookie передавайте этот token в
-`X-CSRF-Token`. После bootstrap удалите `PULSE_BOOTSTRAP_TOKEN` из variables и
-перезапустите webapp. Повторный bootstrap возвращает `409`.
+`X-CSRF-Token`. После bootstrap удалите `PULSE_BOOTSTRAP_TOKEN` из окружения и
+перезапустите приложение. Без токена в конфигурации сервер вернёт `404`.
+При настроенном и верном токене повторное создание владельца вернёт `409`.
 
 Обычный вход выполняется через интерфейс или `POST /api/v1/auth/login`. После
 перезагрузки SPA получает свежий CSRF-token через `GET /api/v1/auth/me`.
@@ -99,23 +99,22 @@ no-store` для `/api/*`.
 
 ### PWA Web Push
 
-Web Push выключен, если хотя бы одна VAPID-переменная не задана. Создайте одну
-стабильную пару P-256 отдельно для каждого контура на доверенной машине после
-установки backend-зависимостей:
+По умолчанию Web Push выключен. Укажите все три переменные VAPID вместе
+или оставьте все три незаданными. Неполный комплект помешает запуску сервера.
+Для каждого окружения создайте отдельную пару P-256 на доверенной машине
+с установленными зависимостями сервера.
 
 ```bash
 ./.venv/bin/python scripts/generate_vapid_keys.py --subject mailto:admin@example.com
 ```
 
-Команда использует Python и зависимости именно из созданного для проекта
-`.venv`, поэтому не требует системного alias `python`. При активированном
-окружении допустим сокращённый вариант `python scripts/generate_vapid_keys.py`.
+Замените адрес в примере на контакт оператора. Команда выводит закрытый
+ключ, поэтому не сохраняйте её вывод в логах.
 
-- `PULSE_WEB_PUSH_VAPID_PUBLIC_KEY` можно отдавать браузеру;
-- `PULSE_WEB_PUSH_VAPID_PRIVATE_KEY` хранится только в secret variables и не
-  должен попадать в логи, снимки экрана или резервные копии конфигурации;
-- `PULSE_WEB_PUSH_VAPID_SUBJECT` — контакт оператора в формате `mailto:` или
-  `https://`.
+- `PULSE_WEB_PUSH_VAPID_PUBLIC_KEY` можно отдавать браузеру.
+- `PULSE_WEB_PUSH_VAPID_PRIVATE_KEY` храните в хранилище секретов.
+- `PULSE_WEB_PUSH_VAPID_SUBJECT` задаёт контакт оператора в формате `mailto:`
+  или `https://`.
 
 Приватный VAPID-ключ подписывает отправку, а
 `PULSE_INTEGRATION_ENCRYPTION_KEY` отдельно шифрует endpoint и ключи браузерной
@@ -558,14 +557,9 @@ cursor budget из раздела 10.
 
 ## 4. Приватный S3 и вложения
 
-Для локальной разработки и GitHub CI MinIO собирается из закреплённых
-официальных исходников в `docker/minio.Dockerfile`, без скачивания готовых
-образов `minio/minio` и `minio/mc`. В Compose используйте
-`docker compose up --build`; при изменении закреплённой версии пересоберите сервисы `minio` и
-`minio-init`. В CI шаг **Build S3-compatible MinIO** собирает тестовый образ,
-а **Start S3-compatible MinIO** проверяет его готовность перед миграциями и
-тестами. Ошибка этих шагов относится к тестовой инфраструктуре GitHub Actions;
-успешный deploy в Timeweb проверяется отдельно.
+В локальном окружении `docker compose up --build` собирает MinIO из
+[исходников с закреплённой версией](../docker/minio.Dockerfile).
+После изменения версии пересоберите сервисы `minio` и `minio-init`.
 
 Бакет должен быть приватным. Webapp получает доступ только через
 `PULSE_S3_ENDPOINT_URL`, `PULSE_S3_REGION`, `PULSE_S3_BUCKET`,
@@ -687,7 +681,7 @@ placeholder как реальный пароль.
 в браузерном хранилище. Изменение пароля выполняется самим владельцем ящика.
 
 Порядок первого развёртывания и проверки реального ящика приведён в
-[production runbook](runbooks/timeweb-production.md#релиз-личной-почты-и-проверка-majordomo).
+[примере для Timeweb](runbooks/timeweb-production.md#релиз-личной-почты-и-проверка-majordomo).
 При откате после миграции `4d6f8a0b2c15` старый образ запускают с
 `PULSE_RUN_MIGRATIONS=false`, сохраняя новые таблицы и существующий ключ
 шифрования. `alembic downgrade` и удаление таблиц `mail_*` уничтожат почтовые
@@ -1046,15 +1040,15 @@ https://crm.example.com/api/v1/admin/integrations/amocrm/oauth/callback
 ```
 
 URI должен использовать HTTPS и дословно совпадать с `redirect_uri` в запросе.
-Начало подключения —
-`POST /api/v1/admin/integrations/amocrm/oauth/start`:
+Замените `AMO_ACCOUNT_DOMAIN` на домен своего аккаунта amoCRM без схемы и пути.
+Для подключения отправьте `POST /api/v1/admin/integrations/amocrm/oauth/start`.
 
 ```json
 {
   "client_id": "AMO_INTEGRATION_ID",
   "client_secret": "AMO_CLIENT_SECRET",
   "redirect_uri": "https://crm.example.com/api/v1/admin/integrations/amocrm/oauth/callback",
-  "allowed_referers": ["example.amocrm.ru"]
+  "allowed_referers": ["AMO_ACCOUNT_DOMAIN"]
 }
 ```
 
@@ -1167,7 +1161,7 @@ status ID. Для старых сопоставлений по одному ID �
 Отчёт записывается в приватный S3 по ключу
 `imports/{workspace_id}/{import_id}/report.json`; endpoint возвращает временную
 подписанную ссылку на пять минут. В UI она доступна по кнопке **Скачать отчёт**.
-Полный production cutover описан в
+Порядок перехода описан в
 [runbook amoCRM](runbooks/amocrm-cutover.md).
 
 ### 9.3. Реквизиты компаний и ИП из DaData

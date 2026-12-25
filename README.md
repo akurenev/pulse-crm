@@ -1,143 +1,77 @@
 # Pulse CRM
 
-Pulse CRM — открытая CRM-система для небольшой команды продаж. Проект развивает
-привычную модель работы с несколькими воронками, сделками, клиентами, задачами и
-диалогами, но не копирует фирменный стиль или материалы amoCRM.
+Открытая CRM для команды продаж, которую можно развернуть на своём сервере.
+В одном рабочем пространстве команда ведёт сделки, хранит контакты и историю
+общения, назначает задачи и планирует повторные продажи.
 
-В репозитории реализован deploy-ready MVP: единый production-образ, миграции,
-интеграции, PostgreSQL-backed job runner, тесты и эксплуатационная документация
-готовы к развёртыванию. Это не означает, что какой-либо production-контур уже
-создан. Целевая конфигурация — до 20 пользователей, 100&nbsp;000 контактов,
-50&nbsp;000 сделок и около 1 млн событий и сообщений.
+[Руководство пользователя](docs/user-guide.md) ·
+[Руководство администратора](docs/admin-guide.md) ·
+[Журнал изменений](CHANGELOG.md)
 
-> [!IMPORTANT]
-> Репозиторий публичный. Домены, IP-адреса, имена облачных ресурсов, строки
-> подключения и значения секретов конкретного production-контура здесь не
-> публикуются. Все адреса и реквизиты в документации — безопасные плейсхолдеры.
+## Возможности
 
-## Возможности MVP
+- **Продажи.** Несколько воронок, канбан и список сделок, настраиваемые этапы,
+  обязательные поля, теги и история покупок.
+- **Клиенты.** Связанные карточки контактов и компаний, несколько телефонов
+  и адресов почты, [поиск реквизитов по ИНН](docs/user-guide.md#company-inn)
+  и [заполнение пустых полей через DaData](docs/user-guide.md#settings-dadata).
+- **Общение.** Общие каналы Email, Telegram и MAX, личная почта сотрудников
+  по IMAP/SMTP, вебхуки и формы для сайта.
+- **Задачи.** Напоминания о следующей покупке, журнал активности, правила
+  оповещений и Web Push в установленном приложении.
+- **Доступ.** Роли владельца, администратора, менеджера и сотрудника.
+  Для сотрудника доступ к сделкам, контактам и задачам ограничен назначением.
+- **Перенос данных.** [Импорт из amoCRM](docs/runbooks/amocrm-cutover.md),
+  загрузка продлений из XLSX и опциональная выгрузка сделок в XLSX.
 
-- контакты, компании и сделки с тегами, заметками и историей покупок;
-- несколько телефонов и адресов электронной почты в одной карточке;
-- [поиск реквизитов по ИНН](docs/user-guide.md#company-inn) через DaData и
-  [массовое заполнение пустых полей](docs/user-guide.md#settings-dadata)
-  с предварительной проверкой, паузой и продолжением;
-- несколько воронок, адаптивные Kanban и list views, карточка сделки;
-- создание и переименование воронок, добавление и редактирование этапов,
-  защищённое удаление неиспользуемых этапов и воронок;
-- встроенные и пользовательские поля, обязательность полей на этапе;
-- задачи, напоминания, следующая покупка и журнал активности;
-- ручные лиды, email, Telegram-бот, MAX-бот, HMAC-webhook и HTML-форма;
-- личный почтовый клиент сотрудников: IMAP/SMTP, папки, черновики, вложения,
-  ответы и пересылка, поиск и явная передача выбранного письма в заметки сделки;
-- правила уведомлений для команды и клиентов, персональные Web Push для PWA;
-- учёт и отзыв подтверждённых согласий клиентов по каждому каналу;
-- возобновляемый идемпотентный импорт из amoCRM: воронки и этапы,
-  пользователи и поля, компании, контакты, сделки, их теги, открытые задачи и
-  заметки;
-- выгрузка всех полей сделок в XLSX за месяц или диапазон дат с выбором воронки
-  и нескольких этапов. По умолчанию она отключена. После включения на сервере
-  доступна владельцу, администратору и менеджеру.
-- запрет кэширования чувствительных API-ответов, ограничение и журналирование
-  быстрого последовательного чтения списков.
-- роли `owner`, `admin`, `manager` и `employee`;
-- интерфейс для mobile, tablet и desktop.
+## Локальный запуск
 
-Монетизация, телефония, SaaS-регистрация, личные аккаунты мессенджеров,
-двусторонняя синхронизация amoCRM и сложные no-code сценарии не входят в MVP.
-
-## Архитектура
-
-Production намеренно состоит только из трёх ресурсов: одного webapp в Timeweb
-App Platform, одной PostgreSQL DBaaS и одного приватного S3-бакета.
-
-```text
-Browser / webhooks / bots / email
-               │
-               ▼
-┌──────────────────────────────────────┐
-│            Pulse webapp              │
-│ FastAPI + React SPA + job supervisor │
-└──────────────┬───────────────┬───────┘
-               │               │
-               ▼               ▼
-        PostgreSQL 17/18    Private S3
-```
-
-React собирается внутри multi-stage Dockerfile и обслуживается FastAPI с того
-же origin. Один процесс Uvicorn обслуживает REST, SSE и входящие webhooks. В
-FastAPI lifespan работает supervisor фоновых циклов. Очередь заданий,
-расписание, leases, transactional outbox и realtime-курсоры хранятся в
-PostgreSQL; Redis, Celery и отдельный worker не требуются. Вложения и отчёты
-хранятся в приватном S3.
-
-Основные технологические решения:
-
-- Python 3.13, FastAPI, SQLAlchemy 2, psycopg 3, Alembic;
-- React, TypeScript, Vite, TanStack Query и Tailwind CSS;
-- PostgreSQL `FOR UPDATE SKIP LOCKED` для заданий и `LISTEN/NOTIFY` для SSE;
-- cursor pagination, optimistic locking и обязательная фильтрация по
-  `workspace_id`;
-- миграции при старте контейнера под PostgreSQL advisory lock;
-- один Uvicorn worker и одна реплика webapp в MVP.
-
-## Структура репозитория
-
-```text
-backend/                 FastAPI, модели, миграции и backend-тесты
-frontend/                React SPA и browser-тесты
-scripts/                 контейнерный запуск и безопасные миграции
-.github/workflows/       CI
-Dockerfile               production-образ всего webapp
-docker-compose.yml       локальный PostgreSQL, MinIO, Mailpit и webapp
-CHANGELOG.md              журнал заметных изменений
-```
-
-## Быстрый локальный запуск
-
-Потребуются Docker Engine с Compose v2 и свободные порты 8000, 5432, 9000,
-9001, 1025 и 8025.
+Установите Docker с Compose v2. По умолчанию используются порты 8000, 5432,
+9000, 9001, 1025 и 8025. Выполните команды из корня проекта.
 
 ```bash
-cp .env.example .env
+cp -n .env.example .env
 docker compose up --build
 ```
 
-После старта доступны:
+Compose запустит [Pulse CRM](http://localhost:8000),
+[документацию API](http://localhost:8000/docs), PostgreSQL,
+[MinIO](http://localhost:9001) и [Mailpit](http://localhost:8025).
+При первом запуске Docker соберёт MinIO из исходников.
 
-- приложение — <http://localhost:8000>;
-- OpenAPI — <http://localhost:8000/docs>;
-- Mailpit — <http://localhost:8025>;
-- MinIO Console — <http://localhost:9001>.
+> [!IMPORTANT]
+> В [примере окружения](.env.example) используются общедоступные тестовые
+> значения. Запускайте Compose в изолированной среде разработки с вымышленными
+> данными. Для рабочего сервера создайте отдельные ключи и пароли.
 
-Первый владелец создаётся запросом `POST /api/v1/auth/bootstrap`: передайте
-`PULSE_BOOTSTRAP_TOKEN` в заголовке `X-Bootstrap-Token`, а в JSON — поля
-`workspace_name`, `workspace_slug`, `email`, `full_name` и `password`. Точный
-контракт и пример доступны в OpenAPI. Endpoint работает только до создания
-первого workspace. После bootstrap замените или удалите token и перезапустите
-webapp. Значения в `.env.example` предназначены только для локальной разработки.
+### Создание первого владельца
 
-Остановить окружение:
+1. Откройте [OpenAPI](http://localhost:8000/docs) и выберите
+   `POST /api/v1/auth/bootstrap` → **Try it out**.
+2. В заголовке `X-Bootstrap-Token` укажите значение `PULSE_BOOTSTRAP_TOKEN`
+   из локального `.env`. Заполните `workspace_name`, `workspace_slug`, `email`,
+   `full_name` и `password`. Используйте пароль длиной от 12 символов.
+3. Нажмите **Execute** и войдите в CRM с созданной учётной записью.
+   Создать рабочее пространство этим способом можно только один раз.
+
+Остановить контейнеры с сохранением данных можно командой `docker compose down`.
+
+## Разработка
+
+Для знакомства с интерфейсом на демонстрационных данных достаточно Node.js 22.
 
 ```bash
-docker compose down
+cd frontend
+npm ci
+npm run dev
 ```
 
-Удаление локальных volume с базой и объектами выполняется только явно:
+Чтобы работать с локальным API, оставьте в Docker только вспомогательные
+сервисы. Запустите сервер из корня проекта в отдельном терминале.
 
 ```bash
-docker compose down --volumes
-```
-
-## Запуск backend и frontend без контейнера webapp
-
-Инфраструктуру можно оставить в Docker, а процессы приложения запускать на
-хосте:
-
-```bash
-cp .env.example .env
+cp -n .env.example .env
 docker compose up -d postgres minio minio-init mailpit
-
 python3.13 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e "backend[dev]"
@@ -148,165 +82,63 @@ alembic -c backend/alembic.ini upgrade head
 uvicorn app.main:app --app-dir backend --reload
 ```
 
-Во втором терминале:
+Затем перезапустите Vite из каталога `frontend` командой
+`VITE_API_MODE=remote npm run dev`. Запросы к API будут направлены на порт 8000.
 
-```bash
-cd frontend
-npm ci
-VITE_API_MODE=remote npm run dev
-```
+[Правила участия](CONTRIBUTING.md) содержат команды для запуска тестов,
+проверки миграций и сборки. Для CI используются временные базы и тестовое
+хранилище. Доступ к рабочим данным и ключ DaData для проверок не требуются.
 
-Vite передаёт запросы локальному API на порту 8000. Для знакомства с интерфейсом
-на демонстрационных данных достаточно `npm run dev` без `VITE_API_MODE`.
-Production-сборку обслуживает FastAPI из `backend/static`.
+## Развёртывание на сервере
 
-### Подключение DaData
+[Dockerfile](Dockerfile) собирает React и FastAPI в один образ. Запустите
+одну реплику с одним процессом Uvicorn на порту 8000 за HTTPS-прокси.
+Потребуются PostgreSQL 17 или 18 и приватное S3-совместимое хранилище.
+Фоновые задания выполняются в том же процессе, очередь хранится в PostgreSQL.
 
-Интеграция необязательна. Владелец или администратор вводит свой API-ключ
-в **Настройки → Интеграции → DaData**. Сервер шифрует его ключом
-`PULSE_INTEGRATION_ENCRYPTION_KEY`. Не добавляйте ключ DaData в исходники,
-переменные Vite и файлы примеров. **Проверить компании** считает карточки
-локально. При поиске и заполнении реквизитов CRM передаёт в DaData ИНН.
-Условия работы фоновой очереди описаны в [руководстве администратора](docs/admin-guide.md).
+Передайте параметры при запуске контейнера. Пароли, токены и закрытые ключи
+храните в хранилище секретов своей платформы.
 
-## Проверки
-
-Основные команды совпадают с обязательными GitHub Actions jobs:
-
-```bash
-ruff check backend/app backend/tests
-mypy backend/app
-python -m pytest backend/tests
-
-# Проверка схемы выполняется на отдельной временной PostgreSQL.
-export TEST_DATABASE_URL='postgresql+psycopg://USER:PASSWORD@HOST:5432/DATABASE'
-PULSE_DATABASE_URL="$TEST_DATABASE_URL" alembic -c backend/alembic.ini upgrade head
-PULSE_DATABASE_URL="$TEST_DATABASE_URL" alembic -c backend/alembic.ini check
-
-cd frontend
-npm run lint
-npm run typecheck
-npm run test
-npm run build
-npm run test:e2e
-
-cd ..
-docker build -t pulse-crm:local .
-```
-
-GitHub Actions поднимает временные PostgreSQL и S3-compatible MinIO. PostgreSQL
-используется для `upgrade head` и `alembic check`, а тесты приложения создают
-временную SQLite, даже если в окружении задана `PULSE_DATABASE_URL`.
-Для CI не нужны реквизиты рабочей базы или ключ DaData.
-
-Тестовые образы MinIO и клиента `mc` собираются из закреплённых официальных
-Go-модулей через `docker/minio.Dockerfile`: готовые образы `minio/minio` и
-`minio/mc` больше не используются. CI собирает target `minio`, а локальный
-Compose — targets `minio` и `mc`. При первом запуске потребуется загрузка
-Go-зависимостей; следующие сборки используют кэш. Это не меняет S3-бакет
-production или контейнер приложения.
-
-## Развёртывание в Timeweb
-
-### 1. Создайте инфраструктуру
-
-1. Выберите один доступный регион и разместите в нём webapp, PostgreSQL и
-   приватную BGP-сеть.
-2. Создайте PostgreSQL 17 или 18 DBaaS без публичного IP.
-3. Создайте приватный S3-бакет стандартного класса; для пилота допустим
-   минимальный тариф с автомасштабированием.
-4. Создайте одно приложение App Platform из этого GitHub-репозитория с
-   окружением `Dockerfile`, портом контейнера `8000` и одной репликой.
-5. Подключите webapp и PostgreSQL к одной приватной BGP-сети.
-
-Не создавайте Redis, отдельный worker или scheduler: фоновые задачи выполняет
-supervisor внутри единственного webapp.
-
-Минимальные тарифы подходят для установки, smoke-тестов и небольшой пилотной
-группы, но не являются гарантией целевой нагрузки. Перед большим импортом и
-полноценным запуском ориентируйтесь на RAM/CPU, p95 API и возраст очереди;
-увеличьте webapp или DBaaS при устойчивом дефиците ресурсов.
-
-### 2. Настройте переменные webapp
-
-Обязательный минимум:
-
-| Переменная | Значение |
+| Переменная | Назначение |
 |---|---|
 | `PULSE_ENVIRONMENT` | `production` |
-| `PULSE_DATABASE_URL` | приватный `postgresql+psycopg://…` URL |
-| `PULSE_SECRET_KEY` | случайный секрет не короче 32 байт |
-| `PULSE_INTEGRATION_ENCRYPTION_KEY` | Base64 от отдельного случайного 32-байтного ключа AES-GCM |
-| `PULSE_INTEGRATION_ENCRYPTION_KEY_ID` | идентификатор активного ключа, например `primary` |
-| `PULSE_WEB_PUSH_VAPID_PUBLIC_KEY` | опционально: открытый Base64URL-ключ P-256 для Web Push; задаётся вместе с двумя следующими переменными |
-| `PULSE_WEB_PUSH_VAPID_PRIVATE_KEY` | опционально: закрытый Base64URL-ключ P-256; хранить только как secret |
-| `PULSE_WEB_PUSH_VAPID_SUBJECT` | опционально: контакт оператора VAPID, например `mailto:admin@example.com` |
-| `PULSE_BOOTSTRAP_TOKEN` | временный одноразовый token; удалить после создания владельца |
+| `PULSE_DATABASE_URL` | Строка подключения к PostgreSQL через `postgresql+psycopg` |
+| `PULSE_SECRET_KEY` | Независимый случайный секрет, например результат `openssl rand -hex 32` |
+| `PULSE_INTEGRATION_ENCRYPTION_KEY` | Ключ шифрования подключений, например результат `openssl rand -base64 32` |
+| `PULSE_INTEGRATION_ENCRYPTION_KEY_ID` | Имя активного ключа, по умолчанию `primary` |
+| `PULSE_BOOTSTRAP_TOKEN` | Отдельный случайный токен длиной от 24 символов для создания владельца |
 | `PULSE_COOKIE_SECURE` | `true` |
-| `PULSE_CRM_EXPORT_ENABLED` | По умолчанию `false`. Значение `true` разрешает владельцу, администратору и менеджеру выгрузку сделок в XLSX. Сотруднику доступ запрещён |
-| `PULSE_CURSOR_PAGE_BUDGET` | `20`; число продолжений cursor-pagination на пользователя и тип списка в одном окне |
-| `PULSE_CURSOR_PAGE_WINDOW_SECONDS` | `900`; окно лимита последовательного чтения списков |
-| `PULSE_ALLOWED_HOSTS` | JSON-массив, например `["crm.example.com"]` |
-| `PULSE_JOB_RUNNER_ENABLED` | `true` |
-| `PULSE_RUN_MIGRATIONS` | `true` |
-| `PULSE_STATIC_DIR` | `/app/backend/static` |
-| `PULSE_S3_ENDPOINT_URL` | S3 endpoint Timeweb |
-| `PULSE_S3_REGION` | регион бакета |
-| `PULSE_S3_BUCKET` | имя приватного бакета |
-| `PULSE_S3_ACCESS_KEY_ID` | access key сервисного аккаунта |
-| `PULSE_S3_SECRET_ACCESS_KEY` | secret key сервисного аккаунта |
+| `PULSE_ALLOWED_HOSTS` | JSON-массив разрешённых доменов, например `["crm.example.com"]` |
+| `PULSE_JOB_RUNNER_ENABLED`, `PULSE_RUN_MIGRATIONS` | `true` для фоновых заданий и миграций при запуске |
+| `PULSE_S3_ENDPOINT_URL`, `PULSE_S3_REGION`, `PULSE_S3_BUCKET` | Адрес сервиса, регион и имя приватного бакета |
+| `PULSE_S3_ACCESS_KEY_ID`, `PULSE_S3_SECRET_ACCESS_KEY` | Реквизиты доступа приложения к бакету |
 
-Секреты задаются только через variables/secrets App Platform. Их нельзя
-добавлять в репозиторий, Docker image, build arguments, документацию,
-скриншоты или логи. Для генерации секретов можно использовать
-`openssl rand -hex 32` на доверенной машине.
+Проверьте `/health/live` и `/health/ready`. При первом запуске
+[создайте владельца](docs/admin-guide.md#1-первый-запуск-и-bootstrap),
+удалите `PULSE_BOOTSTRAP_TOKEN` и перезапустите приложение. Настройте
+резервное копирование базы и файлов. Сохраните ключ шифрования подключений
+и его идентификатор отдельно от базы.
 
-Web Push остаётся выключенным, пока не заданы все три VAPID-переменные. Одну
-стабильную пару для контура создайте на доверенной машине после установки
-backend-зависимостей:
+### Дополнительные настройки
 
-```bash
-./.venv/bin/python scripts/generate_vapid_keys.py --subject mailto:admin@example.com
-```
+- **DaData.** Владелец или администратор может добавить API-ключ в
+  **Настройки → Интеграции → DaData**. Проверка количества компаний выполняется
+  локально. При поиске и заполнении реквизитов CRM отправляет в DaData ИНН.
+- **Почта.** Задайте доверенные серверы IMAP и SMTP в
+  [`PULSE_MAIL_ALLOWED_HOSTS`](docs/admin-guide.md#личные-почтовые-ящики-сотрудников).
+- **Web Push.** Создайте комплект VAPID и задайте все три переменные
+  по [инструкции](docs/admin-guide.md#pwa-web-push).
+- **Выгрузка сделок.** По умолчанию отключена. `PULSE_CRM_EXPORT_ENABLED=true`
+  разрешает [экспорт в XLSX](docs/user-guide.md#deals-export) владельцу,
+  администратору и менеджеру.
 
-Если виртуальное окружение уже активировано через `source .venv/bin/activate`,
-ту же команду можно запускать с `python`. Системный alias `python` в macOS по
-умолчанию может отсутствовать.
+## Документация для разработчиков и администраторов
 
-Открытый ключ можно передать браузеру, закрытый необходимо сохранить только в
-secret variables. Замена пары потребует повторной подписки устройств.
-
-### 3. Выпустите версию
-
-1. Дождитесь успешного CI для конкретного commit в `main`.
-2. Отключите production autodeploy и вручную разверните этот commit.
-3. Entrypoint выполнит Alembic-миграции под advisory lock, затем запустит один
-   Uvicorn worker.
-4. Настройте HTTPS-домен. Dockerfile уже содержит внутренний healthcheck
-   `/health/live`; внешний мониторинг должен проверять `/health/ready`.
-5. Создайте владельца через bootstrap API, затем удалите bootstrap token.
-6. Выполните smoke-тест источников и исходящих каналов.
-
-Перед импортом amoCRM или рискованной миграцией сделайте логический backup.
-Включите ежедневные backup PostgreSQL с хранением не менее 14 копий,
-версионирование/retention S3 и внешний мониторинг `/health/ready`. Откат
-приложения должен использовать предыдущий проверенный commit; миграции
-разрабатываются по expand/contract и не требуют отката схемы.
-
-## Документация проекта
-
-- руководство пользователя — [docs/user-guide.md](docs/user-guide.md);
-- руководство администратора — [docs/admin-guide.md](docs/admin-guide.md);
-- архитектура и границы MVP — [docs/architecture.md](docs/architecture.md);
-- ADR единого webapp — [docs/adr/0001-single-webapp.md](docs/adr/0001-single-webapp.md);
-- production runbook — [docs/runbooks/timeweb-production.md](docs/runbooks/timeweb-production.md);
-- перенос из amoCRM — [docs/runbooks/amocrm-cutover.md](docs/runbooks/amocrm-cutover.md);
-- журнал изменений — [CHANGELOG.md](CHANGELOG.md);
-- дизайн-система — [docs/design/design-system.md](docs/design/design-system.md);
-- правила участия — [CONTRIBUTING.md](CONTRIBUTING.md);
-- политика безопасности — [SECURITY.md](SECURITY.md);
-- лицензия — [Apache License 2.0](LICENSE).
+- [Архитектура](docs/architecture.md) и [выбор единого приложения](docs/adr/0001-single-webapp.md)
+- [Пример развёртывания на Timeweb](docs/runbooks/timeweb-production.md)
+- [Дизайн-система](docs/design/design-system.md)
+- [Политика безопасности](SECURITY.md)
 
 ## Лицензия
 
-Pulse CRM распространяется по лицензии Apache License 2.0.
+Pulse CRM распространяется по лицензии [Apache License 2.0](LICENSE).

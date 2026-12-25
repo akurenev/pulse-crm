@@ -1,51 +1,35 @@
-# Pulse CRM design system
+# Дизайн-система Pulse CRM
 
-The desktop and mobile concept images in this directory are the visual source of
-truth for the MVP interface. Product UI remains code-native.
+Цвета, размеры и адаптивные стили определены в
+[styles.css](../../frontend/src/styles.css). Навигация и основные области
+экрана собраны в [AppShell](../../frontend/src/components/layout/AppShell.tsx).
+Примеры интерфейса есть в [руководстве пользователя](../user-guide.md).
 
-## Direction
+## Компоновка
 
-- Cool blue-gray canvas with true-white surfaces.
-- Deep navy text and indigo as the only primary accent.
-- Thin neutral borders and restrained shadows; no gradients or glass effects.
-- Open rails and lists are preferred over nested card grids.
-- Desktop uses a fixed navigation rail, a four-column Kanban canvas, and a
-  400–420 px deal drawer. Mobile uses a vertical stage list, a full-screen deal
-  sheet, and a five-item bottom navigation.
+- На широком экране навигация находится слева, карточка сделки открывается
+  справа. Ширина панели сделки составляет 560 px, при ширине окна до 1180 px
+  она уменьшается до 500 px.
+- При ширине окна до 720 px карточка занимает весь экран. В нижнем меню
+  находятся **Главная**, **Сделки**, **Клиенты**, **Задачи**, **Почта** и
+  **Ещё**. Кнопка добавления располагается над меню.
+- [Канбан](../user-guide.md#deals-kanban) сохраняет одну строку колонок
+  с горизонтальной прокруткой на всех устройствах. Цветная полоса обозначает
+  этап. Выделенную карточку отличают рамка и светлый фон.
+- На [телефоне](../user-guide.md#mobile) располагайте подписи над значениями
+  и проверяйте, что длинные названия и адреса помещаются в карточке.
 
-## Tokens
+## Цвета и типографика
 
-| Token | Value |
-| --- | --- |
-| canvas | `#f6f8fb` |
-| surface | `#ffffff` |
-| text | `#111827` |
-| muted | `#697386` |
-| border | `#dce1e9` |
-| accent | `#4f46f5` |
-| accent-soft | `#eeedff` |
-| success | `#18a66a` |
-| warning | `#f59e0b` |
-| danger | `#f05a3c` |
-| radius-sm/md/lg | `8 / 10 / 12 px` |
-| shadow | `0 10px 30px rgba(25, 35, 60, .08)` |
+Используйте переменные CSS, чтобы изменения палитры применялись ко всем экранам.
 
-Typography uses Inter with system fallbacks. Page titles are 28–32 px at
-700–750 weight; card titles 15–17 px at 650; UI chrome 13–14 px; metadata
-12–13 px. Controls have a 44 px minimum interactive height on touch layouts.
+| Назначение | Переменные |
+|---|---|
+| Фон страницы и панелей | `--canvas`, `--surface`, `--surface-soft` |
+| Основной и второстепенный текст | `--text`, `--muted`, `--muted-2` |
+| Границы | `--border`, `--border-strong` |
+| Основное действие и выделение | `--accent`, `--accent-hover`, `--accent-soft` |
+| Статусы и этапы | `--blue`, `--violet`, `--green`, `--amber`, `--danger` |
 
-## Reusable families
-
-- Sidebar and bottom navigation share the same outline icon family.
-- Deal cards share one border, spacing, metadata row, avatar, and due-date
-  treatment; selection adds an indigo border and soft surface.
-- Stages use a 4 px top rail with blue, violet, emerald, and amber variants.
-- Drawers, dialogs, and mobile sheets use the same header, tabs, field rows,
-  task rows, message bubbles, and footer composer.
-
-## Copy lock for the primary viewport
-
-`Pulse CRM`, `Главная`, `Сделки`, `Клиенты`, `Задачи`, `Активность`,
-`Настройки`, `Повторные продажи`, `Поиск по сделкам`, `Новая сделка`,
-`Новый лид`, `Связались`, `Предложение`, `Ожидаем оплату`.
-
+Основной шрифт — Inter с системными заменами. Базовый размер текста — 14 px.
+Для статусов и предупреждений дополняйте цвет текстом или значком.
