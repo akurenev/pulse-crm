@@ -74,7 +74,9 @@ async def sales_summary(db: AsyncSession, workspace_id: uuid.UUID, now: datetime
     safe_budget = sa.and_(deals.c.currency.is_not(None), sa.func.count() >= MIN_GROUP)
     result = await db.execute(
         sa.select(
-            *group_by, sa.func.count(), sa.case((safe_budget, sa.func.sum(deals.c.amount)))
+            *group_by,
+            sa.func.count().label("quantity"),
+            sa.case((safe_budget, sa.func.sum(deals.c.amount))).label("budget"),
         ).group_by(*group_by)
     )
     grouped = result.all()
@@ -83,11 +85,11 @@ async def sales_summary(db: AsyncSession, workspace_id: uuid.UUID, now: datetime
         key = first_day.strftime("%Y-%m")
         counts = dict.fromkeys(StageType, 0)
         budgets = {}
-        for period, stage, code, count, amount in grouped:
-            if period == key:
-                counts[stage] += count
-                if code in CURRENCIES and amount is not None:
-                    budgets[code] = format(amount, ".2f")
+        for row in grouped:
+            if row.month == key:
+                counts[row.stage_type] += row.quantity
+                if row.currency in CURRENCIES and row.budget is not None:
+                    budgets[row.currency] = format(row.budget, ".2f")
         # Do not let a total or a percentage reveal a suppressed stage by subtraction.
         total = (
             sum(counts.values()) if all(_count(n) is not None for n in counts.values()) else None
@@ -143,15 +145,17 @@ async def pipeline_risks(
         .subquery()
     )
     rows = await db.execute(
-        sa.select(deals.c.age, deals.c.has_task, sa.func.count()).group_by(
+        sa.select(deals.c.age, deals.c.has_task, sa.func.count().label("quantity")).group_by(
             deals.c.age, deals.c.has_task
         )
     )
     counts: dict[str, dict[str, int | None]] = {
         bucket: {"with_open_task": 0, "without_open_task": 0} for bucket in buckets
     }
-    for bucket, assigned, count in rows:
-        counts[bucket]["with_open_task" if assigned else "without_open_task"] = _count(count)
+    for row in rows:
+        counts[row.age]["with_open_task" if row.has_task else "without_open_task"] = _count(
+            row.quantity
+        )
     return {
         **_report(
             "Риски по открытым сделкам",

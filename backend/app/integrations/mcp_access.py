@@ -82,9 +82,12 @@ async def find_owner(db: AsyncSession, token_hash: str) -> Access | None:
         )
     ).one_or_none()
     if manual:
-        member, permitted = manual
+        member = manual.Membership
         return Access(
-            member.workspace_id, member.user_id, True, permitted and settings.mcp_records_enabled
+            member.workspace_id,
+            member.user_id,
+            True,
+            manual.records_read and settings.mcp_records_enabled,
         )
     if not settings.mcp_oauth_enabled:
         return None
@@ -105,8 +108,8 @@ async def find_owner(db: AsyncSession, token_hash: str) -> Access | None:
     ).one_or_none()
     if not oauth:
         return None
-    member, scope = oauth
-    allowed = set(scope.split()) & set(scopes(settings))
+    member = oauth.Membership
+    allowed = set(oauth.scope.split()) & set(scopes(settings))
     if not allowed:
         return None
     return Access(member.workspace_id, member.user_id, REPORTS in allowed, RECORDS in allowed)

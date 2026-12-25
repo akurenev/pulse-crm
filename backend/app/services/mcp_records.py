@@ -6,7 +6,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 import sqlalchemy as sa
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -138,10 +138,13 @@ async def _search_companies(
     return _page(now, args, [_client(key, label) for key, label in rows])
 
 
+# SQLAlchemy 2.0 types a select by one row tuple, 2.1 by individual columns.
+# The two projections are extended by callers before execution.
 def _deal_contacts(
     workspace_id: uuid.UUID, deal_id: uuid.UUID | sa.orm.InstrumentedAttribute[uuid.UUID]
 ) -> sa.Select[Any]:
-    return (
+    return cast(
+        sa.Select[Any],
         sa.select(Contact.id, _contact_name())
         .join(DealContact, DealContact.contact_id == Contact.id)
         .where(
@@ -149,7 +152,7 @@ def _deal_contacts(
             DealContact.workspace_id == workspace_id,
             DealContact.deal_id == deal_id,
         )
-        .order_by(DealContact.is_primary.desc(), DealContact.created_at, DealContact.id)
+        .order_by(DealContact.is_primary.desc(), DealContact.created_at, DealContact.id),
     )
 
 
@@ -169,7 +172,8 @@ def _deal_query(workspace_id: uuid.UUID, now: datetime) -> sa.Select[Any]:
         .scalar_subquery()
     )
     # Correlated EXISTS avoids multiplying deals with multiple tasks or contacts.
-    return (
+    return cast(
+        sa.Select[Any],
         sa.select(
             Deal.id,
             Deal.title,
@@ -189,7 +193,7 @@ def _deal_query(workspace_id: uuid.UUID, now: datetime) -> sa.Select[Any]:
         .select_from(Deal)
         .outerjoin(Company, sa.and_(_live_company(workspace_id), Company.id == Deal.company_id))
         .outerjoin(Contact, sa.and_(_live_contact(workspace_id), Contact.id == first_contact))
-        .where(deal_scope(workspace_id))
+        .where(deal_scope(workspace_id)),
     )
 
 
