@@ -80,26 +80,27 @@ async def _scan(
             Company.version,
             Company.inn,
             Company.custom_fields,
-            sa.func.count().over(partition_by=Company.inn),
+            sa.func.count().over(partition_by=Company.inn).label("occurrences"),
         )
         .where(Company.workspace_id == workspace_id, Company.deleted_at.is_(None))
         .execution_options(yield_per=500)
     )
     async for chunk in rows.partitions(500):
         items = []
-        for company_id, version, inn, fields, occurrences in chunk:
+        for row in chunk:
+            inn = row.inn
             stats.total += 1
             if not inn or not re.fullmatch(r"[0-9]{10}(?:[0-9]{2})?", inn):
                 stats.no_inn += 1
-            elif occurrences > 1:
+            elif row.occurrences > 1:
                 stats.duplicates += 1
-            elif all(not _blank(fields.get(key)) for key in _required(inn)):
+            elif all(not _blank(row.custom_fields.get(key)) for key in _required(inn)):
                 stats.complete += 1
             else:
                 stats.eligible += 1
                 if job_id:
                     items.append(
-                        {"job_id": job_id, "company_id": company_id, "company_version": version}
+                        {"job_id": job_id, "company_id": row.id, "company_version": row.version}
                     )
         if items:
             await db.execute(sa.insert(DaDataBulkItem), items)
@@ -320,11 +321,24 @@ async def _company(
     return None if duplicate else company
 
 
+async def _running_job(
+    db: AsyncSession, claim: ClaimedJob, *, lock: bool = False
+) -> ImportJob | None:
+    query = sa.select(ImportJob).where(
+        ImportJob.workspace_id == claim.workspace_id,
+        ImportJob.id == uuid.UUID(claim.payload["job_id"]),
+        ImportJob.provider == "dadata",
+        ImportJob.status == ImportStatus.running,
+        ImportJob.version == claim.payload["version"],
+    )
+    return await db.scalar(query.with_for_update() if lock else query)
+
+
 async def _process_one(
-    query: sa.Select[tuple[ImportJob]], cipher: SecretCipher, client: httpx.AsyncClient
+    claim: ClaimedJob, cipher: SecretCipher, client: httpx.AsyncClient
 ) -> bool:
     async with SessionLocal() as db:
-        job = await db.scalar(query)
+        job = await _running_job(db, claim)
         if job is None:
             return False
         await _authorized(db, job)
@@ -344,7 +358,7 @@ async def _process_one(
     # No open database transaction while waiting on the provider.
     parties = await lookup_parties(client, api_key, inn) if inn else []
     async with SessionLocal.begin() as db:
-        job = await db.scalar(query.with_for_update())
+        job = await _running_job(db, claim, lock=True)
         if job is None:
             return False
         await _authorized(db, job)
@@ -376,13 +390,6 @@ async def _process_one(
 
 def make_dadata_handler(cipher: SecretCipher, client: httpx.AsyncClient) -> JobHandler:
     async def handle(claim: ClaimedJob) -> None:
-        query = sa.select(ImportJob).where(
-            ImportJob.workspace_id == claim.workspace_id,
-            ImportJob.id == uuid.UUID(claim.payload["job_id"]),
-            ImportJob.provider == "dadata",
-            ImportJob.status == ImportStatus.running,
-            ImportJob.version == claim.payload["version"],
-        )
         # Rotate the queue job before the supervisor's 30s timeout. Every consumed
         # entry commits independently, so quota errors and restarts keep progress.
         deadline = asyncio.get_running_loop().time() + 12
@@ -390,7 +397,7 @@ def make_dadata_handler(cipher: SecretCipher, client: httpx.AsyncClient) -> JobH
         try:
             async with asyncio.timeout(24):
                 for _ in range(BATCH_SIZE):
-                    if not await _process_one(query, cipher, client):
+                    if not await _process_one(claim, cipher, client):
                         return
                     if asyncio.get_running_loop().time() >= deadline:
                         break
@@ -404,7 +411,7 @@ def make_dadata_handler(cipher: SecretCipher, client: httpx.AsyncClient) -> JobH
             error = "dadata_job_failed"
 
         async with SessionLocal.begin() as db:
-            job = await db.scalar(query.with_for_update())
+            job = await _running_job(db, claim, lock=True)
             if job is None:
                 return
             job.version += 1
