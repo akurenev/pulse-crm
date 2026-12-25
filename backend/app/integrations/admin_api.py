@@ -1426,6 +1426,7 @@ async def _get_import(db: AsyncSession, workspace_id: uuid.UUID, entity_id: uuid
         sa.select(ImportJob).where(
             ImportJob.id == entity_id,
             ImportJob.workspace_id == workspace_id,
+            ImportJob.provider != "dadata",
         )
     )
     if entity is None:
@@ -1443,7 +1444,10 @@ async def list_imports(
         (
             await db.scalars(
                 sa.select(ImportJob)
-                .where(ImportJob.workspace_id == context.workspace_id)
+                .where(
+                    ImportJob.workspace_id == context.workspace_id,
+                    ImportJob.provider != "dadata",
+                )
                 .order_by(ImportJob.created_at.desc())
                 .limit(limit)
             )

@@ -171,6 +171,7 @@ class Invitation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 class Company(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "companies"
     __table_args__ = (
+        sa.Index("ix_companies_workspace_inn", "workspace_id", "inn"),
         sa.Index(
             "ix_companies_workspace_deleted_created_id",
             "workspace_id",
@@ -188,6 +189,8 @@ class Company(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     website: Mapped[str | None] = mapped_column(sa.String(512))
     phone: Mapped[str | None] = mapped_column(sa.String(64))
     email: Mapped[str | None] = mapped_column(sa.String(320))
+    phones: Mapped[list[str]] = mapped_column(JSON_TYPE, default=list, nullable=False)
+    emails: Mapped[list[str]] = mapped_column(JSON_TYPE, default=list, nullable=False)
     tags: Mapped[list[str]] = mapped_column(JSON_TYPE, default=list, nullable=False)
     custom_fields: Mapped[dict[str, Any]] = mapped_column(JSON_TYPE, default=dict, nullable=False)
     version: Mapped[int] = mapped_column(sa.Integer, default=1, nullable=False)

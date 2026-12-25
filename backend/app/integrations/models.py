@@ -98,6 +98,19 @@ class AmoConnectionStatus(StrEnum):
     disconnected = "disconnected"
 
 
+class DaDataConnection(TimestampMixin, Base):
+    """Keep the version after disconnect so stale forms cannot restore a key."""
+
+    __tablename__ = "dadata_connections"
+
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        UUID_TYPE, sa.ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True
+    )
+    encrypted_api_key: Mapped[bytes | None] = mapped_column(sa.LargeBinary)
+    credentials_key_id: Mapped[str | None] = mapped_column(sa.String(100))
+    version: Mapped[int] = mapped_column(sa.Integer, default=1, nullable=False)
+
+
 class AmoCRMConnection(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """One encrypted amoCRM OAuth connection per Pulse workspace."""
 
@@ -855,6 +868,18 @@ class ImportJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     completed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(sa.Text)
     version: Mapped[int] = mapped_column(sa.Integer, default=1, nullable=False)
+
+
+class DaDataBulkItem(Base):
+    """A company and version selected for the current DaData import."""
+
+    __tablename__ = "dadata_bulk_items"
+
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        UUID_TYPE, sa.ForeignKey("import_jobs.id", ondelete="CASCADE"), primary_key=True
+    )
+    company_id: Mapped[uuid.UUID] = mapped_column(UUID_TYPE, primary_key=True)
+    company_version: Mapped[int] = mapped_column(sa.Integer, nullable=False)
 
 
 class ExternalEntityMap(UUIDPrimaryKeyMixin, TimestampMixin, Base):

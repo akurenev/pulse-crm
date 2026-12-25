@@ -17,6 +17,7 @@ import {
   Pause,
   Pencil,
   Play,
+  Plug,
   Plus,
   RefreshCcw,
   RotateCcw,
@@ -64,6 +65,7 @@ import type {
   InvitationCreated,
 } from "../types/api";
 import type { Pipeline } from "../types/crm";
+import { DaDataSettings } from "./DaDataSettings";
 
 const DEMO_NOW = "2026-08-28T08:00:00+05:00";
 
@@ -114,12 +116,13 @@ export default function SettingsPage() {
   const { pipeline, pipelines, deals, loading } = useCrm();
   return (
     <div className="page settings-page">
-      <header className="page-header"><div><h1>Настройки</h1><p>Воронки, поля, каналы, уведомления и импорт</p></div></header>
+      <header className="page-header"><div><h1>Настройки</h1><p>Воронки, поля, каналы, интеграции, уведомления и импорт</p></div></header>
       <Tabs.Root defaultValue="pipelines" orientation="vertical" className="settings-layout">
         <Tabs.List className="settings-nav" aria-label="Разделы настроек">
           <Tabs.Trigger value="pipelines"><Settings2 size={18} /> Воронки и поля</Tabs.Trigger>
           <Tabs.Trigger value="users"><Users size={18} /> Пользователи</Tabs.Trigger>
           <Tabs.Trigger value="channels"><MessageCircle size={18} /> Каналы</Tabs.Trigger>
+          <Tabs.Trigger value="integrations"><Plug size={18} /> Интеграции</Tabs.Trigger>
           <Tabs.Trigger value="notifications"><ShieldCheck size={18} /> Оповещения</Tabs.Trigger>
           <Tabs.Trigger value="import"><Database size={18} /> Импорт</Tabs.Trigger>
         </Tabs.List>
@@ -127,6 +130,7 @@ export default function SettingsPage() {
           <Tabs.Content value="pipelines"><PipelinesPanel currentPipeline={pipeline} dealsCount={deals.length} /></Tabs.Content>
           <Tabs.Content value="users"><InviteUsersPanel /></Tabs.Content>
           <Tabs.Content value="channels"><ChannelsPanel pipelines={pipelines} currentPipelineId={pipeline.id} routingLoading={loading} /></Tabs.Content>
+          <Tabs.Content value="integrations"><SettingsHeading title="Интеграции" /><DaDataSettings /></Tabs.Content>
           <Tabs.Content value="notifications"><NotificationsPanel pipelines={pipelines} /></Tabs.Content>
           <Tabs.Content value="import"><ImportPanel /></Tabs.Content>
         </div>
@@ -1273,7 +1277,7 @@ function ImportPanel() {
         <form onSubmit={(event) => void startImport(event)}>
           <div className="settings-form-grid"><label className="field"><span>Сущности</span><select name="entity_type" defaultValue="all">{importEntities.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label></div>
           <label className="field settings-json"><span>Сопоставление пользователей (JSON)</span><textarea name="user_mapping" rows={6} defaultValue="{}" spellCheck={false} aria-describedby="amo-user-mapping-help" /></label>
-          <p className="settings-form-help" id="amo-user-mapping-help">Необязательно. Укажите пары «ID пользователя amoCRM»: «UUID пользователя Pulse CRM». Например: {`{"88421":"a0ebc999-9c0b-4ef8-9e6a-684fe6772c9d"}`}.</p>
+          <p className="settings-form-help" id="amo-user-mapping-help">Необязательно. Сопоставьте ID пользователя amoCRM с UUID пользователя Pulse CRM по образцу {`{"1":"00000000-0000-4000-8000-00000000000a"}`}.</p>
           <div className="settings-checks"><label><input name="dry_run" type="checkbox" defaultChecked /> Dry-run без записи бизнес-данных</label></div>
           <p className="settings-form-help">Режим «все сущности» переносит данные в безопасной последовательности небольшими страницами. Задание продолжится после перезапуска webapp и может быть приостановлено.</p>
           {error ? <p className="form-error" role="alert">{error}</p> : null}

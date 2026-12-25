@@ -1,10 +1,11 @@
-"""Role-authorized, bounded monthly deal downloads without stored export files."""
+"""Role-authorized, bounded deal downloads without stored export files."""
 
 from __future__ import annotations
 
 import json
+import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from io import BytesIO
 from typing import Any, Literal
@@ -17,7 +18,7 @@ from openpyxl import Workbook  # type: ignore[import-untyped]
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE  # type: ignore[import-untyped]
 from openpyxl.styles import Alignment, Font, PatternFill  # type: ignore[import-untyped]
 from openpyxl.utils import get_column_letter  # type: ignore[import-untyped]
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
@@ -42,20 +43,52 @@ MAX_EXPORT_DEALS = 10_000
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
-class DealExportRequest(BaseModel):
-    month: str = Field(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")
+class DealExportFilters(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     date_field: Literal["created_at", "next_purchase_at", "updated_at"] = "created_at"
     pipeline_id: uuid.UUID | None = None
+    stage_ids: list[uuid.UUID] = Field(default_factory=list)
 
 
-def _month_bounds(month: str, timezone: ZoneInfo) -> tuple[datetime, datetime]:
-    year, number = map(int, month.split("-"))
+class MonthlyDealExport(DealExportFilters):
+    month: str = Field(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")
+
+
+class DateRangeDealExport(DealExportFilters):
+    date_from: date
+    date_to: date
+
+    @field_validator("date_from", "date_to", mode="before")
+    @classmethod
+    def calendar_date(cls, value: object) -> str:
+        # Pydantic also accepts timestamps, which have no workspace-local date semantics.
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            raise ValueError("expected YYYY-MM-DD")
+        return value
+
+
+def _export_period(
+    payload: MonthlyDealExport | DateRangeDealExport, timezone: ZoneInfo
+) -> tuple[datetime, datetime, str]:
     try:
-        start = datetime(year, number, 1, tzinfo=timezone)
-        end = datetime(year + (number == 12), number % 12 + 1, 1, tzinfo=timezone)
-        return start.astimezone(UTC), end.astimezone(UTC)
+        if isinstance(payload, MonthlyDealExport):
+            year, number = map(int, payload.month.split("-"))
+            first = date(year, number, 1)
+            stop = date(year + (number == 12), number % 12 + 1, 1)
+            label = payload.month
+        else:
+            first = payload.date_from
+            if first > payload.date_to:
+                raise ValueError("reversed date range")
+            stop = payload.date_to + timedelta(days=1)
+            label = f"{first}_{payload.date_to}"
+        # Convert each local midnight separately, including across offset changes.
+        start = datetime.combine(first, time.min, timezone).astimezone(UTC)
+        end = datetime.combine(stop, time.min, timezone).astimezone(UTC)
+        return start, end, label
     except (ValueError, OverflowError) as exc:
-        raise HTTPException(status_code=422, detail="invalid export month") from exc
+        raise HTTPException(status_code=422, detail="invalid export period") from exc
 
 
 def _cell_value(value: Any, timezone: ZoneInfo) -> Any:
@@ -111,7 +144,7 @@ def _workbook(headers: list[str], rows: list[list[Any]], timezone: ZoneInfo) -> 
 
 @router.post("/deals/export")
 async def export_deals(
-    payload: DealExportRequest,
+    payload: MonthlyDealExport | DateRangeDealExport,
     context: CurrentCRMExporter,
     db: AsyncSession = Depends(get_session),
 ) -> Response:
@@ -119,7 +152,7 @@ async def export_deals(
         timezone = ZoneInfo(context.workspace.timezone)
     except ZoneInfoNotFoundError:
         timezone = ZoneInfo("UTC")
-    start, end = _month_bounds(payload.month, timezone)
+    start, end, period = _export_period(payload, timezone)
     date_column = getattr(Deal, payload.date_field)
     query = (
         sa.select(Deal, Pipeline.name, Stage.name, Company, User, Source)
@@ -127,7 +160,14 @@ async def export_deals(
             Pipeline,
             sa.and_(Pipeline.id == Deal.pipeline_id, Pipeline.workspace_id == context.workspace_id),
         )
-        .join(Stage, sa.and_(Stage.id == Deal.stage_id, Stage.workspace_id == context.workspace_id))
+        .join(
+            Stage,
+            sa.and_(
+                Stage.id == Deal.stage_id,
+                Stage.pipeline_id == Deal.pipeline_id,
+                Stage.workspace_id == context.workspace_id,
+            ),
+        )
         .outerjoin(
             Company,
             sa.and_(
@@ -162,6 +202,8 @@ async def export_deals(
     )
     if payload.pipeline_id:
         query = query.where(Deal.pipeline_id == payload.pipeline_id)
+    if payload.stage_ids:
+        query = query.where(Deal.stage_id.in_(payload.stage_ids))
     records = (await db.execute(query)).all()
     if len(records) > MAX_EXPORT_DEALS:
         raise HTTPException(
@@ -253,8 +295,16 @@ async def export_deals(
                 company.name if company else None,
                 str(deal.company_id) if deal.company_id else None,
                 company.inn if company else None,
-                company.phone if company else None,
-                company.email if company else None,
+                "; ".join(
+                    dict.fromkeys(value for value in [company.phone, *company.phones] if value)
+                )
+                if company
+                else None,
+                "; ".join(
+                    dict.fromkeys(value for value in [company.email, *company.emails] if value)
+                )
+                if company
+                else None,
                 "\n".join(
                     f"{contact.first_name} {contact.last_name}".strip() for contact in contacts
                 ),
@@ -299,19 +349,14 @@ async def export_deals(
         entity_type="workspace",
         entity_id=context.workspace_id,
         actor_id=context.user_id,
-        payload={
-            "month": payload.month,
-            "date_field": payload.date_field,
-            "pipeline_id": str(payload.pipeline_id) if payload.pipeline_id else None,
-            "count": len(records),
-        },
+        payload={**payload.model_dump(mode="json"), "count": len(records)},
     )
     await db.commit()
     return Response(
         content,
         media_type=XLSX_MEDIA_TYPE,
         headers={
-            "Content-Disposition": f'attachment; filename="deals-{payload.month}.xlsx"',
+            "Content-Disposition": f'attachment; filename="deals-{period}.xlsx"',
             "Cache-Control": "no-store",
         },
     )

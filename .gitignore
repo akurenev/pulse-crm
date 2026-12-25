@@ -4,6 +4,10 @@
 !.env.example
 *.pem
 *.key
+*.p12
+*.pfx
+*.cookies
+*.har
 
 # Python
 __pycache__/
@@ -39,6 +43,21 @@ test-results/
 
 # Runtime data
 *.log
+*.sqlite
+*.sqlite3
+*.sqlite*-wal
+*.sqlite*-shm
+*.db
+*.sql
+*.sql.gz
+*.dump
+*.bak
+*.xlsx
+*.csv
+*.eml
+backups/
+exports/
+output/
 tmp/
 uploads/
 .cache/

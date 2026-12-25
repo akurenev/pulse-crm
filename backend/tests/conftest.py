@@ -8,14 +8,18 @@ import httpx
 import pytest
 import pytest_asyncio
 
-database_file = tempfile.NamedTemporaryFile(prefix="pulse-tests-", suffix=".sqlite3", delete=False)
-database_file.close()
-os.environ.setdefault("PULSE_ENVIRONMENT", "test")
-os.environ.setdefault("PULSE_DATABASE_URL", f"sqlite+aiosqlite:///{database_file.name}")
-os.environ.setdefault("PULSE_JOB_RUNNER_ENABLED", "false")
-os.environ.setdefault("PULSE_COOKIE_SECURE", "false")
-os.environ.setdefault("PULSE_BOOTSTRAP_TOKEN", "test-bootstrap-token")
-os.environ.setdefault("PULSE_ALLOWED_HOSTS", '["testserver"]')
+# The fixture below drops tables. Never inherit the application's database or
+# session settings, even when the developer has sourced .env before pytest.
+test_directory = tempfile.TemporaryDirectory(prefix="pulse-tests-")
+test_database_url = f"sqlite+aiosqlite:///{test_directory.name}/tests.sqlite3"
+os.environ.update(
+    PULSE_ENVIRONMENT="test",
+    PULSE_DATABASE_URL=test_database_url,
+    PULSE_JOB_RUNNER_ENABLED="false",
+    PULSE_COOKIE_SECURE="false",
+    PULSE_BOOTSTRAP_TOKEN="test-bootstrap-token",
+    PULSE_ALLOWED_HOSTS='["testserver"]',
+)
 
 from app.db import Base, engine  # noqa: E402
 from app.integrations import models as integration_models  # noqa: E402, F401
@@ -24,6 +28,8 @@ from app.main import app  # noqa: E402
 
 @pytest_asyncio.fixture(autouse=True)
 async def reset_database() -> AsyncIterator[None]:
+    if str(engine.url) != test_database_url:
+        raise RuntimeError("Refusing to reset a database outside the pytest temporary directory")
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.drop_all)
         await connection.run_sync(Base.metadata.create_all)

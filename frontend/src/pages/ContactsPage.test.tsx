@@ -4,6 +4,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 
+import { ApiError } from "../lib/api";
+import type { DaDataParty } from "../lib/dadata";
 import type { ApiCompany, ApiContact, ApiDeal, ApiUser, CursorPage } from "../types/api";
 import ContactsPage from "./ContactsPage";
 
@@ -68,6 +70,8 @@ const company = (id: string, name: string): ApiCompany => ({
   website: null,
   phone: null,
   email: `${id}@example.com`,
+  emails: [],
+  phones: [],
   tags: [],
   custom_fields: {},
   version: 1,
@@ -120,6 +124,7 @@ beforeEach(() => {
   patchMock.mockReset();
   postMock.mockReset();
   getMock.mockImplementation((path: string) => {
+    if (path === "/integrations/dadata") return Promise.resolve({ configured: false, version: 0 });
     if (path === "/users") return Promise.resolve([responsibleUser]);
     const [pathname, query = ""] = path.split("?");
     const params = new URLSearchParams(query);
@@ -149,6 +154,190 @@ beforeEach(() => {
 });
 
 afterEach(cleanup);
+
+describe("ContactsPage company lookup", () => {
+  const party: DaDataParty = {
+    inn: "0000000000",
+    name: "ООО «Пример»",
+    full_name: "Общество с ограниченной ответственностью «Пример»",
+    kpp: "000000001",
+    ogrn: "0000000000000",
+    legal_address: "Тестовый город, улица Примерная, 1",
+    okved: null,
+    status: "ACTIVE",
+    branch_type: "MAIN",
+  };
+
+  async function openForm(initial?: ApiCompany, configured = true) {
+    const user = userEvent.setup();
+    let stored = initial;
+    getMock.mockImplementation((path: string) => {
+      if (path === "/integrations/dadata") return Promise.resolve({ configured, version: 1 });
+      if (path === "/users") return Promise.resolve([]);
+      if (path.startsWith("/companies?") && stored) return Promise.resolve({ items: [stored], next_cursor: null });
+      return Promise.resolve({ items: [], next_cursor: null });
+    });
+    patchMock.mockImplementation((_path: string, payload: Partial<ApiCompany>) => {
+      if (stored) stored = { ...stored, ...payload, version: stored.version + 1 };
+      return Promise.resolve(stored);
+    });
+    const { queryClient } = renderPage();
+    await user.click(screen.getByRole("button", { name: "Компании" }));
+    if (initial) {
+      await user.click(await screen.findByText(initial.name));
+      await user.click(screen.getByRole("button", { name: "Редактировать компанию" }));
+    } else {
+      await user.click(screen.getByRole("button", { name: "Добавить компанию" }));
+    }
+    const dialog = within(screen.getByRole("dialog"));
+    const lookup = () => dialog.findByRole("button", { name: "Заполнить по ИНН" });
+    return { user, queryClient, dialog, lookup, inn: dialog.getByLabelText("ИНН"), name: dialog.getByLabelText("Название") };
+  }
+
+  it("leaves manual entry available when the integration is disconnected", async () => {
+    const { dialog, name, user } = await openForm(undefined, false);
+    await user.type(name, "Вручную");
+    expect(requestedPaths()).toContain("/integrations/dadata");
+    expect(dialog.queryByRole("button", { name: "Заполнить по ИНН" })).not.toBeInTheDocument();
+    await user.click(dialog.getByRole("button", { name: "Сохранить" }));
+    expect(postMock).toHaveBeenCalledWith("/companies", expect.objectContaining({ name: "Вручную", custom_fields: {} }));
+  });
+
+  it("previews branches, warns about duplicates and saves only the applied branch", async () => {
+    const { dialog, name, user, inn, lookup } = await openForm();
+    const branch = { ...party, name: "Тестовый филиал", kpp: "000000002", branch_type: "BRANCH" };
+    postMock.mockResolvedValueOnce({ suggestions: [party, branch], duplicate: true });
+    expect(await lookup()).toBeDisabled();
+    await user.type(inn, "0000-000 000");
+    expect(postMock).not.toHaveBeenCalled();
+    await user.click(await lookup());
+    expect(postMock).toHaveBeenCalledWith("/integrations/dadata/lookup", { inn: party.inn });
+    expect(await dialog.findByText(/уже есть другая компания/)).toBeVisible();
+    await user.selectOptions(dialog.getByRole("combobox"), "1");
+    expect(dialog.getByText(branch.kpp)).toBeVisible();
+    expect(name).toHaveValue("");
+    await user.click(dialog.getByRole("button", { name: "Подставить реквизиты" }));
+    expect(name).toHaveValue(branch.name);
+    expect(postMock).toHaveBeenCalledTimes(1);
+    await user.click(dialog.getByRole("button", { name: "Сохранить" }));
+    expect(postMock).toHaveBeenLastCalledWith("/companies", expect.objectContaining({
+      inn: party.inn,
+      name: branch.name,
+      custom_fields: {
+        registration_status: "ACTIVE",
+        full_name: party.full_name,
+        kpp: branch.kpp,
+        ogrn: party.ogrn,
+        legal_address: party.legal_address,
+        dadata_fields: ["registration_status", "full_name", "kpp", "ogrn", "legal_address"],
+      },
+    }));
+  });
+
+  it("shows a replacement warning and keeps unrelated and unavailable fields when editing", async () => {
+    const initial = {
+      ...company("edit", "Старое название"),
+      inn: party.inn,
+      custom_fields: { status: "Клиент", kpp: "000000003", okved: "00.00", dadata_fields: ["okved"] },
+    };
+    const { dialog, name, user, lookup } = await openForm(initial);
+    postMock.mockResolvedValueOnce({ suggestions: [{ ...party, status: "LIQUIDATED" }], duplicate: false });
+    await user.click(await lookup());
+    expect(postMock).toHaveBeenCalledWith("/integrations/dadata/lookup", { inn: party.inn, company_id: initial.id });
+    expect(await dialog.findByText("Деятельность прекращена")).toHaveClass("company-liquidated");
+    expect(dialog.getByText(/изменятся.*Название.*КПП/)).toBeVisible();
+    expect(name).toHaveValue(initial.name);
+    await user.click(dialog.getByRole("button", { name: "Подставить реквизиты" }));
+    await user.click(dialog.getByRole("button", { name: "Сохранить" }));
+    expect(patchMock).toHaveBeenCalledWith("/companies/edit", expect.objectContaining({
+      name: party.name,
+      expected_version: initial.version,
+      custom_fields: expect.objectContaining({
+        status: "Клиент", registration_status: "LIQUIDATED", kpp: party.kpp, okved: "00.00",
+        dadata_fields: expect.arrayContaining(["okved", "registration_status", "kpp"]),
+      }),
+    }));
+    expect(await dialog.findByText("Деятельность прекращена")).toHaveClass("company-liquidated");
+    expect(dialog.getByText("000000001")).toBeVisible();
+  });
+
+  it("closes the company editor on Escape without reopening the details", async () => {
+    const { dialog, user, lookup } = await openForm({ ...company("edit", "Пример"), inn: party.inn });
+    postMock.mockResolvedValueOnce({ suggestions: [party], duplicate: false });
+    await user.click(await lookup());
+    await dialog.findByRole("button", { name: "Подставить реквизиты" });
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(patchMock).not.toHaveBeenCalled();
+  });
+
+  it("retains the draft and its version after a background update and conflict until cancelled", async () => {
+    const initial = { ...company("edit", "Пример"), inn: party.inn };
+    const { dialog, name, user, lookup, queryClient } = await openForm(initial);
+    postMock.mockResolvedValueOnce({ suggestions: [party], duplicate: false });
+    await user.click(await lookup());
+    await user.click(await dialog.findByRole("button", { name: "Подставить реквизиты" }));
+    await user.type(name, " (черновик)");
+    const background = { ...initial, version: 2, custom_fields: { okved: "00.00" } };
+    act(() => {
+      queryClient.setQueriesData({ queryKey: ["companies"] }, { items: [background], next_cursor: null });
+    });
+    patchMock.mockRejectedValue(new ApiError("version conflict", 409));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await user.click(dialog.getByRole("button", { name: "Сохранить" }));
+      expect(await dialog.findByText(/обновите страницу и повторите редактирование/)).toBeVisible();
+      expect(dialog.getByLabelText("Название")).toHaveValue(`${party.name} (черновик)`);
+      expect(patchMock).toHaveBeenNthCalledWith(attempt + 1, "/companies/edit", expect.objectContaining({
+        expected_version: 1,
+        custom_fields: expect.objectContaining({ kpp: party.kpp }),
+      }));
+    }
+    await user.click(dialog.getByRole("button", { name: "Отмена" }));
+    expect(await dialog.findByText("00.00")).toBeVisible();
+  });
+
+  it("ignores a late response after an INN change and clears only values supplied by DaData", async () => {
+    const initial = {
+      ...company("edit", "Старое название"),
+      inn: party.inn,
+      custom_fields: { region: "Тест", ogrn: "0000000000000", kpp: party.kpp, dadata_fields: ["kpp", "region"] },
+    };
+    const { dialog, name, user, inn, lookup } = await openForm(initial);
+    let resolveFirst!: (value: unknown) => void;
+    postMock.mockReturnValueOnce(new Promise((resolve) => { resolveFirst = resolve; }));
+    await user.click(await lookup());
+    await user.type(inn, "00");
+    const ip = { ...party, name: "ИП Тест", inn: "000000000000", ogrn: "000000000000000", kpp: null };
+    postMock.mockResolvedValueOnce({ suggestions: [ip], duplicate: false });
+    await user.click(await lookup());
+    expect(await dialog.findByText("ОГРНИП")).toBeVisible();
+    expect(dialog.getByText("Город")).toBeVisible();
+    await act(async () => { resolveFirst({ suggestions: [party], duplicate: true }); });
+    expect(dialog.queryByText(/уже есть другая компания/)).not.toBeInTheDocument();
+    await user.click(dialog.getByRole("button", { name: "Подставить реквизиты" }));
+    expect(name).toHaveValue(ip.name);
+    await user.clear(inn);
+    expect(name).toHaveValue(initial.name);
+    expect(dialog.getByText(/прежние реквизиты из DaData будут удалены/)).toBeVisible();
+    await user.click(dialog.getByRole("button", { name: "Сохранить" }));
+    expect(patchMock).toHaveBeenCalledWith("/companies/edit", expect.objectContaining({
+      inn: null, custom_fields: { region: "Тест", ogrn: initial.custom_fields.ogrn },
+    }));
+  });
+
+  it("supports manual entry after an error or no match", async () => {
+    const { dialog, name, user, inn, lookup } = await openForm();
+    postMock.mockRejectedValueOnce(new Error("lookup failed")).mockResolvedValueOnce({ suggestions: [], duplicate: false });
+    await user.type(name, "Черновик");
+    await user.type(inn, party.inn);
+    await user.click(await lookup());
+    expect(await dialog.findByText(/временно недоступна/)).toBeVisible();
+    await user.click(await lookup());
+    expect(await dialog.findByText(/ничего не найдено/)).toBeVisible();
+    await user.click(dialog.getByRole("button", { name: "Сохранить" }));
+    expect(postMock).toHaveBeenLastCalledWith("/companies", expect.objectContaining({ name: "Черновик", custom_fields: {} }));
+  });
+});
 
 describe("ContactsPage pagination", () => {
   it("moves through independent contact and company cursor pages and resets on search", async () => {
@@ -188,6 +377,40 @@ describe("ContactsPage pagination", () => {
       expect(getMock.mock.calls.some(([path]) => path === "/contacts?limit=25&search=%D0%BF%D0%B5%D1%80%D0%B2%D1%8B%D0%B9")).toBe(true);
     });
     expect(requestedPaths().filter((path) => path.includes("/contacts?") && path.includes("search=")).length).toBe(1);
+  });
+
+  it.each([
+    { query: "secondary@example.test", description: "a secondary email" },
+    { query: "70001112233", description: "a normalized phone number" },
+  ])("keeps contacts matched by the server using $description", async ({ query }) => {
+    const user = userEvent.setup();
+    const matchedContact: ApiContact = {
+      ...contact("contact-server-match", "Найденный"),
+      primary_email: "primary@example.test",
+      primary_phone: "+7 000 000-00-00",
+      emails: ["primary@example.test", "secondary@example.test"],
+      phones: ["+7 000 000-00-00", "+7 (000) 111-22-33"],
+    };
+    getMock.mockImplementation((path: string) => {
+      if (path === "/users") return Promise.resolve([responsibleUser]);
+      const [pathname, searchParams = ""] = path.split("?");
+      if (pathname === "/contacts") {
+        const search = new URLSearchParams(searchParams).get("search");
+        return Promise.resolve({
+          items: search === query ? [matchedContact] : [contact("contact-initial", "Исходный")],
+          next_cursor: null,
+        });
+      }
+      return Promise.reject(new Error(`Unexpected GET ${path}`));
+    });
+    renderPage();
+
+    expect(await screen.findByText("Исходный Контакт")).toBeInTheDocument();
+    await user.type(screen.getByPlaceholderText("Имя, компания, ИНН, тег, телефон или email"), query);
+
+    expect(await screen.findByText("Найденный Контакт")).toBeInTheDocument();
+    expect(screen.queryByText("Исходный Контакт")).not.toBeInTheDocument();
+    expect(requestedPaths()).toContain(`/contacts?${new URLSearchParams({ limit: "25", search: query })}`);
   });
 
   it("shows no invented assignee for remote contacts and retries a failed request", async () => {
@@ -328,6 +551,71 @@ describe("ContactsPage linked records", () => {
 });
 
 describe("ContactsPage contact management", () => {
+  it.each(["contacts", "companies"] as const)("creates %s with several contact points", async (collection) => {
+    const user = userEvent.setup();
+    postMock.mockResolvedValue(collection === "contacts" ? contact("created", "Тест") : company("created", "Тест"));
+    renderPage();
+    if (collection === "companies") await user.click(screen.getByRole("button", { name: "Компании" }));
+    await user.click(screen.getByRole("button", { name: collection === "contacts" ? "Добавить контакт" : "Добавить компанию" }));
+    const dialog = screen.getByRole("dialog");
+    await user.type(within(dialog).getByLabelText(collection === "contacts" ? "Имя" : "Название"), "Тест");
+    await user.type(within(dialog).getByLabelText("Email", { exact: true }), "first@example.com");
+    await user.click(within(dialog).getByRole("button", { name: "Добавить email" }));
+    await user.type(within(dialog).getByLabelText("Email 2", { exact: true }), "second@example.com");
+    await user.type(within(dialog).getByLabelText("Телефон", { exact: true }), "+7 000 000-00-01");
+    await user.click(within(dialog).getByRole("button", { name: "Добавить телефон" }));
+    await user.type(within(dialog).getByLabelText("Телефон 2", { exact: true }), "+7 000 000-00-02");
+    await user.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(postMock).toHaveBeenCalledWith(`/${collection}`, expect.objectContaining({
+      emails: ["first@example.com", "second@example.com"],
+      phones: ["+7 000 000-00-01", "+7 000 000-00-02"],
+      ...(collection === "contacts"
+        ? { primary_email: "first@example.com", primary_phone: "+7 000 000-00-01" }
+        : { email: "first@example.com", phone: "+7 000 000-00-01" }),
+    })));
+  });
+
+  it.each(["contacts", "companies"] as const)("preserves extra %s contact points and promotes the next after deletion", async (collection) => {
+    const user = userEvent.setup();
+    let storedContact = { ...contact("contact-multi", "Тест"), primary_email: "first@example.com", emails: ["first@example.com", "second@example.com"], phones: ["+7 000 000-00-00", "+7 000 000-00-02"] };
+    let storedCompany = { ...company("company-multi", "Тестовая компания"), email: "first@example.com", phone: "+7 000 000-00-00", emails: [...storedContact.emails], phones: [...storedContact.phones] };
+    getMock.mockImplementation((path: string) => {
+      if (path === "/users") return Promise.resolve([responsibleUser]);
+      const pathname = path.split("?")[0];
+      if (pathname === "/contacts") return Promise.resolve({ items: [storedContact], next_cursor: null });
+      if (pathname === "/companies") return Promise.resolve({ items: [storedCompany], next_cursor: null });
+      return Promise.resolve({ items: [], next_cursor: null });
+    });
+    patchMock.mockImplementation((_path: string, payload: Record<string, unknown>) => {
+      if (collection === "contacts") {
+        storedContact = { ...storedContact, ...payload, version: 2 } as typeof storedContact;
+        return Promise.resolve(storedContact);
+      }
+      storedCompany = { ...storedCompany, ...payload, version: 2 } as typeof storedCompany;
+      return Promise.resolve(storedCompany);
+    });
+    renderPage();
+    if (collection === "companies") await user.click(screen.getByRole("button", { name: "Компании" }));
+    await user.click(await screen.findByText(collection === "contacts" ? "Тест Контакт" : "Тестовая компания"));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByText("second@example.com")).toBeInTheDocument();
+    expect(within(dialog).getByText("+7 000 000-00-02")).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: collection === "contacts" ? "Редактировать контакт" : "Редактировать компанию" }));
+    expect(within(dialog).getByLabelText("Email 2", { exact: true })).toHaveValue("second@example.com");
+    await user.click(within(dialog).getByRole("button", { name: "Удалить email 1" }));
+    await user.click(within(dialog).getByRole("button", { name: "Удалить телефон 1" }));
+    await user.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(patchMock).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      emails: ["second@example.com"], phones: ["+7 000 000-00-02"],
+      ...(collection === "contacts"
+        ? { primary_email: "second@example.com", primary_phone: "+7 000 000-00-02" }
+        : { email: "second@example.com", phone: "+7 000 000-00-02" }),
+    })));
+    await user.click(within(dialog).getByRole("button", { name: collection === "contacts" ? "Редактировать контакт" : "Редактировать компанию" }));
+    expect(within(dialog).getByLabelText("Email", { exact: true })).toHaveValue("second@example.com");
+    expect(within(dialog).getByLabelText("Телефон", { exact: true })).toHaveValue("+7 000 000-00-02");
+  });
+
   it("edits a contact with its current version and refreshes the list cache", async () => {
     const user = userEvent.setup();
     let storedContact = contact("contact-edit", "Анна");
@@ -370,7 +658,7 @@ describe("ContactsPage contact management", () => {
     await user.clear(email);
     await user.type(email, "maria@example.com");
     await user.clear(phone);
-    await user.type(phone, "+7 999 123-45-67");
+    await user.type(phone, "+7 000 123-45-67");
     await user.type(tags, " VIP, Партнёр, vip ");
     await user.selectOptions(assigneeSelect, responsibleUser.id);
     await user.click(within(detail).getByRole("button", { name: "Сохранить" }));
@@ -380,9 +668,9 @@ describe("ContactsPage contact management", () => {
       first_name: "Мария",
       last_name: "Новая",
       primary_email: "maria@example.com",
-      primary_phone: "+7 999 123-45-67",
+      primary_phone: "+7 000 123-45-67",
       emails: ["maria@example.com"],
-      phones: ["+7 999 123-45-67"],
+      phones: ["+7 000 123-45-67"],
       tags: ["VIP", "Партнёр"],
       assignee_id: responsibleUser.id,
     }));
@@ -410,6 +698,8 @@ describe("ContactsPage contact management", () => {
         inn: payload.inn as string | null,
         email: payload.email as string | null,
         phone: payload.phone as string | null,
+        emails: payload.emails as string[],
+        phones: payload.phones as string[],
         website: payload.website as string | null,
         tags: payload.tags as string[],
         version: 2,
@@ -440,6 +730,8 @@ describe("ContactsPage contact management", () => {
       inn: "000000000000",
       email: "new-company@example.com",
       phone: "+7 000 111-22-33",
+      emails: ["new-company@example.com"],
+      phones: ["+7 000 111-22-33"],
       website: "https://company.example.com",
       tags: ["Партнёр", "VIP"],
     }));
