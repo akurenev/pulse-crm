@@ -225,6 +225,7 @@ async def test_all_roles_and_workspaces_cannot_read_or_mutate_another_private_ma
     operations: list[tuple[str, str, dict[str, Any]]] = [
         ("GET", f"/accounts/{created['id']}/folders", {}),
         ("GET", f"/accounts/{created['id']}/messages", {}),
+        ("GET", f"/accounts/{created['id']}/messages?starred=true", {}),
         ("GET", f"/messages/{message['id']}", {}),
         (
             "PATCH",
@@ -251,6 +252,45 @@ async def test_all_roles_and_workspaces_cannot_read_or_mutate_another_private_ma
     for method, path, kwargs in operations:
         response = await client.request(method, "/api/v1/mail" + path, headers=peer, **kwargs)
         assert response.status_code == 404, (role, path, response.text)
+
+
+@pytest.mark.asyncio
+async def test_starred_messages_are_filtered_per_account_before_pagination(
+    client: httpx.AsyncClient, owner_auth: dict[str, object], mail_storage: MailS3
+) -> None:
+    del mail_storage
+    mailbox = await account(client, owner_auth)
+    other = await account(client, owner_auth, email="second@example.com")
+    older = await draft(client, owner_auth, mailbox["id"])
+    plain = await draft(client, owner_auth, mailbox["id"])
+    newer = await draft(client, owner_auth, mailbox["id"])
+    unrelated = await draft(client, owner_auth, other["id"])
+    for message in (older, newer, unrelated):
+        response = await client.patch(
+            f"/api/v1/mail/messages/{message['id']}",
+            headers=headers(owner_auth),
+            json={
+                "expected_version": message["version"],
+                "is_starred": True,
+                "is_read": message is newer,
+            },
+        )
+        assert response.status_code == 200, response.text
+
+    path = f"/api/v1/mail/accounts/{mailbox['id']}/messages"
+    first = (await client.get(path, params={"starred": True, "limit": 1})).json()
+    assert [item["id"] for item in first["items"]] == [newer["id"]]
+    assert first["next_cursor"]
+    last = (
+        await client.get(path, params={"starred": True, "limit": 1, "cursor": first["next_cursor"]})
+    ).json()
+    assert [item["id"] for item in last["items"]] == [older["id"]]
+    assert last["next_cursor"] is None
+    unread = (await client.get(path, params={"starred": True, "unread": True})).json()
+    assert [item["id"] for item in unread["items"]] == [older["id"]]
+    unstarred = (await client.get(path, params={"starred": False})).json()
+    assert [item["id"] for item in unstarred["items"]] == [plain["id"]]
+    assert len((await client.get(path)).json()["items"]) == 3
 
 
 @pytest.mark.asyncio

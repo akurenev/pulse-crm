@@ -47,6 +47,39 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe("personal mailbox", () => {
+  it("requests starred messages from the server, honoring the folder and search", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByRole("button", { name: /Тестовый клиент/ });
+    await user.click(screen.getByRole("button", { name: "Со звездой" }));
+    await user.type(screen.getByRole("searchbox"), "client");
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledWith(
+      expect.stringContaining("folder_id=demo-inbox&search=client&starred=true"), expect.anything(),
+    ));
+    await user.click(screen.getByRole("button", { name: "Все письма" }));
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledWith(
+      expect.stringContaining("messages?limit=50&search=client&starred=true"), expect.anything(),
+    ));
+  });
+
+  it("passes only an HTTPS download and the attachment name to Android", async () => {
+    const user = userEvent.setup();
+    const postMessage = vi.fn();
+    vi.stubGlobal("PulseDownload", { postMessage });
+    const attachment = record.attachments[0];
+    const url = "https://files.example.com/sample.pdf";
+    mocks.post.mockResolvedValueOnce({ url: "http://files.example.com/sample.pdf" }).mockResolvedValueOnce({ url });
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: /Тестовый клиент/ }));
+    const download = await screen.findByRole("button", { name: /Предложение.pdf/ });
+    await user.click(download);
+    await screen.findByRole("alert");
+    expect(postMessage).not.toHaveBeenCalled();
+    await user.click(download);
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ url, name: attachment.original_filename }));
+    expect(storageSet).not.toHaveBeenCalled();
+  });
+
   it("opens a related thread message through its full detail endpoint", async () => {
     const user = userEvent.setup();
     const related = { ...record, id: "related-message", subject: "Ответ по срокам", body_text: "Полный текст связанного письма, загруженный отдельным запросом.", received_at: "2026-10-20T09:00:00Z" };

@@ -61,4 +61,5 @@ backend/tests
 frontend/e2e
 frontend/dist
 frontend/coverage
+android
 docs

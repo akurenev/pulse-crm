@@ -1,7 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { useQuery } from "@tanstack/react-query";
-import { CheckCircle2, Paperclip, X } from "lucide-react";
-import { useDeferredValue, useState, type FormEvent, type ReactNode } from "react";
+import { CheckCircle2, Paperclip, Send, X } from "lucide-react";
+import { useDeferredValue, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import { Button } from "../../components/Button";
 import { api, ApiError, remoteEnabled } from "../../lib/api";
@@ -9,10 +9,36 @@ import { useCrm } from "../../state/crm-store";
 import type { ApiDeal, CursorPage } from "../../types/api";
 import type { MailAccount, MailAccountInput, MailAttachment, MailCompose, MailMessage } from "../../types/mail";
 import { fileSize, mailError, parseAddresses, validAddresses } from "./helpers";
+import "./mail-composer.css";
 
-export function MailDialog({ title, description, onClose, children, wide = false }: { title: string; description: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+// Some soft keyboards resize only the visual viewport, leaving 100dvh unchanged.
+function fitComposer(dialog: HTMLDivElement | null) {
+  const viewport = window.visualViewport;
+  if (!viewport || !dialog) return;
+  const resize = () => {
+    if (viewport.scale !== 1) return;
+    dialog.style.setProperty("--compose-height", `${viewport.height}px`);
+    dialog.style.setProperty("--compose-top", `${viewport.offsetTop}px`);
+  };
+  resize();
+  viewport.addEventListener("resize", resize);
+  viewport.addEventListener("scroll", resize);
+  return () => {
+    viewport.removeEventListener("resize", resize);
+    viewport.removeEventListener("scroll", resize);
+  };
+}
+
+export function MailDialog({ title, description, onClose, children, wide = false, initialFocus }: {
+  title: string; description: string; onClose: () => void; children: ReactNode; wide?: boolean; initialFocus?: () => void;
+}) {
   return <Dialog.Root open onOpenChange={(open) => { if (!open) onClose(); }}>
-    <Dialog.Portal><Dialog.Overlay className="dialog-overlay" /><Dialog.Content className={`dialog-content mail-dialog${wide ? " mail-dialog--wide" : ""}`} onPointerDownOutside={(event) => event.preventDefault()}>
+    <Dialog.Portal><Dialog.Overlay className="dialog-overlay" /><Dialog.Content
+      className={`dialog-content mail-dialog${wide ? " mail-dialog--wide" : ""}`}
+      ref={wide ? fitComposer : undefined}
+      onPointerDownOutside={(event) => event.preventDefault()}
+      onOpenAutoFocus={(event) => { if (initialFocus) { event.preventDefault(); initialFocus(); } }}
+    >
       <header className="dialog-header"><div><Dialog.Title>{title}</Dialog.Title><Dialog.Description>{description}</Dialog.Description></div><button className="icon-button" aria-label="Закрыть" type="button" onClick={onClose}><X size={20} /></button></header>
       {children}
     </Dialog.Content></Dialog.Portal>
@@ -73,6 +99,7 @@ export function MailComposer({ account, initial, draft, forward, forwardedAttach
   const [to, setTo] = useState(initial.to_addresses.join(", "));
   const [cc, setCc] = useState(initial.cc_addresses.join(", "));
   const [bcc, setBcc] = useState(initial.bcc_addresses.join(", "));
+  const [showCopies, setShowCopies] = useState(Boolean(cc || bcc));
   const [subject, setSubject] = useState(initial.subject);
   const [body, setBody] = useState(initial.body_text);
   const [signature, setSignature] = useState("");
@@ -83,6 +110,17 @@ export function MailComposer({ account, initial, draft, forward, forwardedAttach
   const [closeConfirm, setCloseConfirm] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const recipient = useRef<HTMLInputElement>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const attachmentCount = files.length + (saved?.attachments.length ?? (forward ? forwardedAttachments.length : 0));
+  function focusField() {
+    if (initial.reply_to_message_id && initial.to_addresses.length) {
+      editor.current?.focus();
+      editor.current?.setSelectionRange(0, 0);
+    } else {
+      recipient.current?.focus();
+    }
+  }
   const change = (fn: () => void) => { fn(); setDirty(true); setNotice(""); };
   const close = () => { if (pending) return; if (dirty || files.length) setCloseConfirm(true); else onClose(); };
   async function save(send: boolean) {
@@ -101,22 +139,61 @@ export function MailComposer({ account, initial, draft, forward, forwardedAttach
       }
     } finally { setPending(false); }
   }
-  return <MailDialog title={draft ? "Редактировать черновик" : "Новое письмо"} description={`От: ${account.display_name} <${account.email}>`} onClose={close} wide>
-    <form className="mail-form" onSubmit={(event) => { event.preventDefault(); void save(true); }}>
-      {error ? <p className="mail-alert" role="alert">{error}</p> : null}
-      {notice ? <p className="mail-success" role="status"><CheckCircle2 size={16} />{notice}</p> : null}
-      {forward && !saved && forwardedAttachments.length ? <p className="mail-muted">Вложения исходного письма ({forwardedAttachments.length}) будут добавлены к черновику при сохранении. После сохранения их можно удалить.</p> : null}
-      <label>Кому<input value={to} placeholder="client@example.com" onChange={(event) => change(() => setTo(event.target.value))} /></label>
-      <div className="mail-form__row"><label>Копия<input value={cc} onChange={(event) => change(() => setCc(event.target.value))} /></label><label>Скрытая копия<input value={bcc} onChange={(event) => change(() => setBcc(event.target.value))} /></label></div>
-      <label>Тема<input value={subject} maxLength={998} onChange={(event) => change(() => setSubject(event.target.value))} /></label>
-      <label>Текст письма<textarea rows={11} value={body} maxLength={100000} onChange={(event) => change(() => setBody(event.target.value))} /></label>
-      <details><summary>Подпись</summary><label>Текст подписи<textarea rows={2} value={signature} onChange={(event) => setSignature(event.target.value)} /></label><Button type="button" compact disabled={!signature.trim()} onClick={() => change(() => { setBody((old) => `${old}\n\n${signature.trim()}`); setSignature(""); })}>Добавить подпись в письмо</Button></details>
-      {saved?.attachments.map((attachment) => <span key={attachment.id} className="mail-attachment"><Paperclip size={14} /><span>{attachment.original_filename} · {fileSize(attachment.size_bytes)}</span><button className="icon-button" type="button" disabled={pending} aria-label={`Удалить вложение ${attachment.original_filename}`} onClick={() => { setPending(true); setError(""); void onRemoveAttachment(saved, attachment).then(setSaved).catch((cause: unknown) => { setError(mailError(cause)); if (cause instanceof ApiError && cause.status === 409) void onConflict(saved.id).then(setSaved).catch(() => undefined); }).finally(() => setPending(false)); }}><X size={15} /></button></span>)}
-      {files.map((file, index) => <div key={`${file.name}-${index}`} className="mail-attachment"><Paperclip size={14} /><span>{file.name} · {fileSize(file.size)}</span><button type="button" className="icon-button" aria-label={`Убрать ${file.name}`} onClick={() => change(() => setFiles((current) => current.filter((_, item) => item !== index)))}><X size={15} /></button></div>)}
-      <label className="mail-file-label"><Paperclip size={17} />Прикрепить файлы<input aria-label="Прикрепить файлы" type="file" multiple onChange={(event) => { const selected = Array.from(event.target.files ?? []); change(() => setFiles((old) => [...old, ...selected])); event.target.value = ""; }} /></label>
-      <p className="mail-muted">Черновик сохраняется по кнопке. Текст не записывается в хранилище браузера.</p>
-      <div className="dialog-actions"><Button type="button" onClick={close} disabled={pending}>Закрыть</Button><Button type="button" onClick={() => void save(false)} disabled={pending}>Сохранить черновик</Button><Button variant="primary" type="submit" disabled={pending || account.status === "disabled"}>{pending ? "Сохраняем…" : "Отправить"}</Button></div>
-      {closeConfirm ? <div className="mail-alert"><p>Закрыть редактор и потерять несохранённые изменения?</p><Button type="button" onClick={() => setCloseConfirm(false)}>Продолжить редактирование</Button><Button type="button" variant="danger" onClick={onClose}>Закрыть без сохранения</Button></div> : null}
+  const title = draft ? "Редактировать черновик" : forward ? "Пересылка письма" : initial.reply_to_message_id ? "Ответ на письмо" : "Новое письмо";
+  return <MailDialog title={title} description={`От: ${account.display_name} <${account.email}>`} onClose={close} initialFocus={focusField} wide>
+    <form className="mail-form mail-compose" onSubmit={(event) => event.preventDefault()} onKeyDown={(event) => {
+      if ((event.ctrlKey || event.metaKey) && (event.code === "KeyS" || event.key.toLowerCase() === "s")) {
+        event.preventDefault();
+        if (!pending && !closeConfirm && !event.repeat) void save(false);
+      }
+    }}>
+      <fieldset className="mail-compose__fields" disabled={closeConfirm}>
+        <div className="mail-compose__recipients">
+          <label>Кому<input ref={recipient} readOnly={pending} inputMode="email" autoCapitalize="none" value={to} placeholder="client@example.com" onChange={(event) => change(() => setTo(event.target.value))} /></label>
+          {!showCopies && <Button type="button" variant="ghost" compact title="Добавить копию и скрытую копию" onClick={() => setShowCopies(true)}>Копия</Button>}
+        </div>
+        {showCopies && <div className="mail-form__row">
+          <label>Копия<input readOnly={pending} inputMode="email" autoCapitalize="none" value={cc} onChange={(event) => change(() => setCc(event.target.value))} /></label>
+          <label>Скрытая копия<input readOnly={pending} inputMode="email" autoCapitalize="none" value={bcc} onChange={(event) => change(() => setBcc(event.target.value))} /></label>
+        </div>}
+        <label>Тема<input readOnly={pending} value={subject} maxLength={998} onChange={(event) => change(() => setSubject(event.target.value))} /></label>
+        <label className="mail-compose__body">Текст письма<textarea ref={editor} readOnly={pending} rows={10} value={body} maxLength={100000} onChange={(event) => change(() => setBody(event.target.value))} /></label>
+        <details>
+          <summary>Подпись</summary>
+          <label>Текст подписи<textarea rows={2} value={signature} onChange={(event) => setSignature(event.target.value)} /></label>
+          <Button type="button" compact disabled={pending || !signature.trim()} onClick={() => change(() => { setBody((old) => `${old}\n\n${signature.trim()}`); setSignature(""); })}>Добавить подпись в письмо</Button>
+        </details>
+        {forward && !saved && forwardedAttachments.length ? <p className="mail-muted">Вложения исходного письма ({forwardedAttachments.length}) будут добавлены к черновику при сохранении. После сохранения их можно удалить.</p> : null}
+        {saved?.attachments.map((attachment) => <span key={attachment.id} className="mail-attachment"><Paperclip size={14} /><span>{attachment.original_filename} · {fileSize(attachment.size_bytes)}</span><button className="icon-button" type="button" disabled={pending} aria-label={`Удалить вложение ${attachment.original_filename}`} onClick={() => { setPending(true); setError(""); void onRemoveAttachment(saved, attachment).then(setSaved).catch((cause: unknown) => { setError(mailError(cause)); if (cause instanceof ApiError && cause.status === 409) void onConflict(saved.id).then(setSaved).catch(() => undefined); }).finally(() => setPending(false)); }}><X size={15} /></button></span>)}
+        {files.map((file, index) => <div key={`${file.name}-${index}`} className="mail-attachment"><Paperclip size={14} /><span>{file.name} · {fileSize(file.size)}</span><button type="button" className="icon-button" disabled={pending} aria-label={`Убрать ${file.name}`} onClick={() => change(() => setFiles((current) => current.filter((_, item) => item !== index)))}><X size={15} /></button></div>)}
+        <p className="mail-muted">Сохраните черновик кнопкой или сочетанием Ctrl / ⌘ + S. Текст не записывается в хранилище браузера.</p>
+      </fieldset>
+      <footer className="mail-compose__footer">
+        {closeConfirm ? <div className="mail-alert" role="alert">
+          <p>Закрыть редактор и потерять несохранённые изменения?</p>
+          <Button type="button" onClick={() => setCloseConfirm(false)}>Продолжить редактирование</Button>
+          <Button type="button" variant="danger" onClick={onClose}>Закрыть без сохранения</Button>
+        </div> : <>
+          {error ? <p className="mail-alert" role="alert">{error}</p> : null}
+          {notice ? <p className="mail-success" role="status"><CheckCircle2 size={16} />{notice}</p> : null}
+          <div className="mail-compose__actions">
+            <label className="mail-file-label" title="Прикрепить файлы">
+              <Paperclip size={19} /><span>Прикрепить файлы</span>{attachmentCount > 0 && <strong>{attachmentCount}</strong>}
+              <input aria-label="Прикрепить файлы" disabled={pending} type="file" multiple onChange={(event) => {
+                const selected = Array.from(event.target.files ?? []);
+                if (selected.length) change(() => setFiles((old) => [...old, ...selected]));
+                event.target.value = "";
+              }} />
+            </label>
+            <Button type="button" aria-label="Сохранить черновик" aria-keyshortcuts="Control+S Meta+S" title="Сохранить черновик (Ctrl / ⌘ + S)" onClick={() => void save(false)} disabled={pending}>
+              <span>Сохранить черновик</span><span>Черновик</span>
+            </Button>
+            <Button variant="primary" type="button" onClick={() => void save(true)} disabled={pending || account.status === "disabled"}>
+              <Send size={16} />{pending ? "Сохраняем…" : "Отправить"}
+            </Button>
+          </div>
+        </>}
+      </footer>
     </form>
   </MailDialog>;
 }

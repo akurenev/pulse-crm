@@ -397,6 +397,7 @@ async def list_messages(
     thread_key: str | None = Query(default=None, max_length=998),
     search: str | None = Query(default=None, max_length=200),
     unread: bool | None = None,
+    starred: bool | None = None,
     cursor: str | None = Query(default=None, max_length=512),
     limit: int = Query(default=50, ge=1, le=100),
     db: AsyncSession = Depends(get_session),
@@ -421,6 +422,8 @@ async def list_messages(
         query = query.where(MailMessage.thread_key == thread_key)
     if unread is not None:
         query = query.where(MailMessage.is_read.is_(not unread))
+    if starred is not None:
+        query = query.where(MailMessage.is_starred.is_(starred))
     if search and search.strip():
         term = (
             "%" + search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
