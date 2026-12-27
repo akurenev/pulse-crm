@@ -1,0 +1,40 @@
+package org.pulsecrm.mobile;
+
+import java.util.Arrays;
+import java.util.List;
+import java.util.regex.Pattern;
+
+final class PushRoute {
+    private static final Pattern ID = Pattern.compile(
+            "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+
+    private PushRoute() {}
+
+    static boolean valid(String kind, String url) {
+        if (kind == null || url == null) return false;
+        switch (kind) {
+            case "mail": return url.equals("/mail");
+            case "test":
+            case "general": return url.equals("/");
+            case "deal":
+            case "task":
+                String prefix = "/" + kind + "s?" + kind + "=";
+                return url.startsWith(prefix) && ID.matcher(url.substring(prefix.length())).matches();
+            default: return false;
+        }
+    }
+
+    static boolean bound(String current, String supplied) {
+        return current != null && current.matches("[a-f0-9]{32}") && current.equals(supplied);
+    }
+
+    // One delivery may be retried when another phone is offline. Keep only
+    // the last 128 opaque tags so even a dismissed alert is not shown twice.
+    static String remember(String recent, String tag) {
+        if (tag == null || !tag.matches("[a-zA-Z0-9_:.-]{1,96}")) return null;
+        if (recent.isEmpty()) return tag;
+        List<String> tags = Arrays.asList(recent.split(","));
+        if (tags.contains(tag)) return null;
+        return tag + "," + String.join(",", tags.subList(0, Math.min(tags.size(), 127)));
+    }
+}

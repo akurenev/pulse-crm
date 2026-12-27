@@ -487,6 +487,7 @@ class RuntimeHandlers:
         form_processor: FormProcessor | None = None,
         notification_expander: NotificationExpander | None = None,
         web_push_sender: WebPushDeliverySender | None = None,
+        android_push_sender: WebPushDeliverySender | None = None,
         now: Clock = _utcnow,
         cleanup_batch_size: int = 1_000,
     ) -> None:
@@ -503,6 +504,7 @@ class RuntimeHandlers:
         self.form_processor: FormProcessor = form_processor or process_form_submission
         self.notification_expander = notification_expander
         self.web_push_sender = web_push_sender
+        self.android_push_sender = android_push_sender
         self.now = now
         self.cleanup_batch_size = cleanup_batch_size
 
@@ -1083,7 +1085,8 @@ class RuntimeHandlers:
         Restricted employee ownership is represented by the assignee column on
         the target row.  Holding that row together with membership/user locks
         until the provider call completes prevents a reassignment or account
-        change from landing in the authorization-to-send gap.
+        change from landing in the authorization-to-send gap for notifications
+        containing text. Data-only Android pushes release these locks before HTTP.
         """
 
         async with self.session_factory() as session:
@@ -1117,13 +1120,24 @@ class RuntimeHandlers:
                     self._suppress_employee_delivery(delivery, job=job)
                     return
 
-                result = await self._send_notification_delivery(delivery)
-                await self._finalize_delivery(
-                    session,
-                    delivery=delivery,
-                    result=result,
-                    in_app=delivery.channel == "in_app",
-                )
+                if delivery.channel != "android_push":
+                    result = await self._send_notification_delivery(delivery)
+                    await self._finalize_delivery(
+                        session,
+                        delivery=delivery,
+                        result=result,
+                        in_app=delivery.channel == "in_app",
+                    )
+                    return
+
+        # Android carries only a safe route and an opaque event tag. Finish
+        # the common authorization transaction before OAuth and FCM requests.
+        if self.android_push_sender is None:
+            raise RuntimeWiringError("Android push sender is not configured")
+        result = await self.android_push_sender(delivery)
+        await self._mark_delivery_sent(
+            delivery.id, result, workspace_id=delivery.workspace_id, in_app=False,
+        )
 
     @staticmethod
     async def _employee_delivery_is_allowed(
@@ -1135,7 +1149,7 @@ class RuntimeHandlers:
         recipient_id = delivery.recipient_id
         if (
             recipient_id is None
-            or delivery.channel not in {"in_app", "web_push"}
+            or delivery.channel not in {"in_app", "web_push", "android_push"}
             or delivery.recipient_address != str(recipient_id)
         ):
             return False
@@ -2224,6 +2238,7 @@ class IntegrationRuntime:
         form_processor: FormProcessor | None = None,
         notification_expander: NotificationExpander | None = None,
         web_push_sender: WebPushDeliverySender | None = None,
+        android_push_sender: WebPushDeliverySender | None = None,
         extra_handlers: Mapping[str, JobHandler] | None = None,
         concurrency: int = 4,
         scheduler_interval_seconds: float = 2.0,
@@ -2242,6 +2257,7 @@ class IntegrationRuntime:
             form_processor=form_processor,
             notification_expander=notification_expander,
             web_push_sender=web_push_sender,
+            android_push_sender=android_push_sender,
             now=now,
         )
         registry = self.handlers.registry()

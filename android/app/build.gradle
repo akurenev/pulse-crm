@@ -10,13 +10,30 @@ android {
         applicationId 'org.pulsecrm.mobile'
         minSdk 26
         targetSdk 35
-        versionCode 1
-        versionName '1.0'
+        versionCode 2
+        versionName '1.1'
+    }
+
+    signingConfigs {
+        release {
+            // Only the release script supplies the directory. Debug and CI need no secrets.
+            def directory = providers.environmentVariable('PULSE_ANDROID_SIGNING_DIR').orNull
+            if (directory) {
+                storeFile new File(directory, 'release.p12')
+                storeType 'PKCS12'
+                keyAlias 'pulse-crm'
+                storePassword new File(directory, 'release.pass').getText('UTF-8').trim()
+                keyPassword storePassword
+            }
+        }
     }
 
     buildTypes {
         debug {
             applicationIdSuffix '.debug'
+        }
+        release {
+            signingConfig signingConfigs.release
         }
     }
 
@@ -27,8 +44,10 @@ android {
 }
 
 dependencies {
+    implementation 'com.google.firebase:firebase-messaging:24.1.0'
     implementation "androidx.activity:activity:1.9.3"
     implementation "androidx.core:core:1.15.0"
+    implementation 'androidx.fragment:fragment:1.8.4'
     implementation "org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.9.25"
     implementation 'androidx.webkit:webkit:1.12.1'
     testImplementation 'junit:junit:4.13.2'

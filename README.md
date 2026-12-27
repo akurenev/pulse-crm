@@ -18,8 +18,8 @@
 - **Общение.** Общие каналы Email, Telegram и MAX, [личная почта сотрудников](docs/user-guide.md#mail)
   по IMAP/SMTP, вебхуки и формы для сайта.
 - **На телефоне.** [Клиент для Android](docs/user-guide.md#android) открывает
-  почту и другие разделы CRM. [Сборка APK](docs/admin-guide.md#приложение-для-android)
-  выполняется отдельно от сборки веб-приложения.
+  почту и другие разделы CRM, принимает фоновые уведомления через Firebase.
+  [Сборка APK и AAB](docs/admin-guide.md#приложение-для-android) выполняется отдельно.
 - **Задачи.** Напоминания о следующей покупке, журнал активности, правила
   оповещений и Web Push в [установленной PWA](docs/user-guide.md#pwa-install).
 - **ИИ для руководителя.** Владелец может [подключить MCP-клиент](docs/user-guide.md#settings-mcp)
@@ -134,6 +134,8 @@ uvicorn app.main:app --app-dir backend --reload
   [`PULSE_MAIL_ALLOWED_HOSTS`](docs/admin-guide.md#личные-почтовые-ящики-сотрудников).
 - **Web Push.** Создайте комплект VAPID и задайте все три переменные
   по [инструкции](docs/admin-guide.md#pwa-web-push).
+- **Уведомления Android.** [Настройте Firebase](docs/admin-guide.md#android-push)
+  на сервере. Подключить отправку можно после выпуска APK.
 - **Выгрузка сделок.** По умолчанию отключена. `PULSE_CRM_EXPORT_ENABLED=true`
   разрешает [экспорт в XLSX](docs/user-guide.md#deals-export) владельцу,
   администратору и менеджеру.

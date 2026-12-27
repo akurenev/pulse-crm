@@ -267,6 +267,11 @@ a {
 .notification-menu__item time { color: var(--muted); font-size: 9px; }
 .notification-menu__dot { width: 7px; height: 7px; margin-top: 5px; border-radius: 50%; background: var(--accent); }
 .notification-menu p { margin: 14px 10px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.push-settings--android { padding: 12px; gap: 9px; }
+.push-settings--android .push-settings__status strong { font-size: 13px; }
+.push-settings--android p, .push-settings--android small { margin: 0; font-size: 12px; line-height: 1.5; }
+.push-settings--android .push-settings__actions:empty { display: none; }
+.push-settings--android .push-settings__actions button { min-height: 44px; font-size: 13px; flex: 1 1 auto; }
 .mobile-header,
 .bottom-nav { display: none; }
 .pwa-install-prompt {

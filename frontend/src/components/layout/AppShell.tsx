@@ -26,6 +26,8 @@ import type { UserSummary } from "../../types/crm";
 import { Avatar } from "../Avatar";
 import { BrandMark } from "../BrandMark";
 import { PushNotificationSettings } from "../PushNotificationSettings";
+import { AndroidPushSettings } from "../AndroidPushSettings";
+import { useAndroidPush, type AndroidPushControl } from "../useAndroidPush";
 
 const navigation = [
   { to: "/", label: "Главная", icon: Home, end: true },
@@ -68,6 +70,7 @@ const REALTIME_FALLBACK_INTERVAL_MS = 15_000;
 export function AppShell() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const { session, logout, refreshSession } = useAuth();
+  const androidPush = useAndroidPush(session ? `${session.workspace.id}:${session.user.id}` : "");
   const navigate = useNavigate();
   const location = useLocation();
   const canManageSettings = session?.user.role === "owner" || session?.user.role === "admin";
@@ -107,13 +110,13 @@ export function AppShell() {
       <header className="mobile-header">
         <BrandMark compact />
         <span className="mobile-header__title">{mobileTitle}</span>
-        <NotificationCenter size={21} />
+        <NotificationCenter size={21} androidPush={androidPush} />
         <UserMenu user={currentUser} email={session?.user.email ?? "owner@pulse.local"} onLogout={async () => { await logout(); navigate("/login", { replace: true }); }} />
       </header>
 
       <header className="topbar">
         <div />
-        <NotificationCenter size={20} />
+        <NotificationCenter size={20} androidPush={androidPush} />
         <UserMenu user={currentUser} email={session?.user.email ?? "owner@pulse.local"} onLogout={async () => { await logout(); navigate("/login", { replace: true }); }} />
       </header>
 
@@ -144,7 +147,7 @@ const demoNotifications: ApiInAppNotification[] = [
   { id: "notice-3", subject: "Следующая покупка", body: "Поставка для «Север Кофе» через 7 дней.", delivered_at: new Date(Date.now() - 7_200_000).toISOString(), created_at: new Date(Date.now() - 7_200_000).toISOString() },
 ];
 
-function NotificationCenter({ size }: { size: number }) {
+function NotificationCenter({ size, androidPush }: { size: number; androidPush: AndroidPushControl | null }) {
   const notificationsQuery = useQuery({
     queryKey: ["notifications"],
     queryFn: () => api.get<ApiInAppNotification[]>("/notifications?limit=20"),
@@ -160,7 +163,7 @@ function NotificationCenter({ size }: { size: number }) {
       <DropdownMenu.Portal>
         <DropdownMenu.Content className="notification-menu" align="end" sideOffset={8}>
           <header><strong>Уведомления</strong><small>{notifications.length ? `${notifications.length} последних` : "Новых событий нет"}</small></header>
-          <PushNotificationSettings />
+          {androidPush ? <AndroidPushSettings control={androidPush} /> : <PushNotificationSettings />}
           <div>
             {notifications.map((notification) => (
               <DropdownMenu.Item key={notification.id} className="notification-menu__item">

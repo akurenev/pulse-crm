@@ -64,6 +64,8 @@ class Settings(BaseSettings):
     web_push_vapid_public_key: str | None = None
     web_push_vapid_private_key: str | None = None
     web_push_vapid_subject: str | None = None
+    fcm_client_file: Path | None = None
+    fcm_credentials_file: Path | None = None
     s3_endpoint_url: str | None = None
     s3_region: str = "ru-1"
     s3_bucket: str | None = None

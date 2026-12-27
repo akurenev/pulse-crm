@@ -2,6 +2,12 @@ package org.pulsecrm.mobile;
 
 import android.annotation.SuppressLint;
 import android.app.AlertDialog;
+import android.app.NotificationManager;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Bundle;
@@ -30,6 +36,7 @@ import android.widget.Toast;
 
 import androidx.activity.ComponentActivity;
 import androidx.activity.OnBackPressedCallback;
+import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -44,6 +51,14 @@ public final class MainActivity extends ComponentActivity {
     private Server server;
     private WebView web;
     private Attachments attachments;
+    private PushBridge push;
+    private final BroadcastReceiver refreshToken = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (web != null && server != null && server.accepts(web.getUrl())) {
+                web.evaluateJavascript("window.dispatchEvent(new Event('pulse:android-token'))", null);
+            }
+        }
+    };
     private Screen screen;
     private EditText address;
     private Button domain, submit, secondary;
@@ -79,6 +94,9 @@ public final class MainActivity extends ComponentActivity {
         submit = findViewById(R.id.submit);
         secondary = findViewById(R.id.secondary);
         attachments = new Attachments(this);
+        push = new PushBridge(this);
+        ContextCompat.registerReceiver(this, refreshToken, new IntentFilter(PushMessages.TOKEN),
+                ContextCompat.RECEIVER_NOT_EXPORTED);
 
         address.setOnEditorActionListener((field, action, event) -> {
             if (action != EditorInfo.IME_ACTION_GO) return false;
@@ -100,7 +118,47 @@ public final class MainActivity extends ComponentActivity {
         });
         server = Server.parse(getPreferences(MODE_PRIVATE).getString(SERVER, ""));
         if (server == null) showSetup(false);
-        else loadMailbox();
+        else {
+            String target = pushTarget(getIntent());
+            loadPage(target == null ? "/mail" : target);
+            if (target != null) dismissPush(getIntent());
+        }
+    }
+
+    private String pushTarget(Intent intent) {
+        if (intent == null || !PushMessages.OPEN.equals(intent.getAction()) || server == null) return null;
+        SharedPreferences prefs = PushStore.prefs(this);
+        String url = intent.getStringExtra("url");
+        if (!PushRoute.bound(prefs.getString("binding", null), intent.getStringExtra("binding"))
+                || !server.origin.equals(prefs.getString("origin", null))
+                || !PushRoute.valid(intent.getStringExtra("kind"), url)) return null;
+        return url;
+    }
+
+    private void dismissPush(Intent intent) {
+        getSystemService(NotificationManager.class).cancel(intent.getStringExtra("tag"), 1);
+        setIntent(new Intent(this, MainActivity.class));
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        String target = pushTarget(intent);
+        if (target == null) return;
+        WebView view = web;
+        if (view == null) {
+            loadPage(target);
+            dismissPush(intent);
+            return;
+        }
+        view.evaluateJavascript("!!document.querySelector('[role=dialog], [role=alertdialog], dialog[open]')", open -> {
+            if (view != web || pushTarget(intent) == null) return;
+            if (screen != Screen.CRM || !"false".equals(open)) {
+                Toast.makeText(this, R.string.push_pending, Toast.LENGTH_LONG).show();
+                return;
+            }
+            dismissPush(intent);
+            view.loadUrl(server.origin + target);
+        });
     }
 
     private int dp(int units) {
@@ -186,6 +244,7 @@ public final class MainActivity extends ComponentActivity {
                     .setOnCancelListener(dialog -> submit.setEnabled(true))
                     .setNegativeButton(R.string.cancel, (dialog, which) -> submit.setEnabled(true))
                     .setPositiveButton(R.string.change, (dialog, which) -> {
+                        PushStore.disable(this);
                         if (web != null) web.clearCache(true);
                         destroyBrowser();
                         WebStorage.getInstance().deleteAllData();
@@ -213,8 +272,12 @@ public final class MainActivity extends ComponentActivity {
         domain.setContentDescription(getString(R.string.server_menu) + ", " + domain.getText());
     }
 
-    @SuppressLint("SetJavaScriptEnabled") // Required for Pulse's React application.
     private void loadMailbox() {
+        loadPage("/mail");
+    }
+
+    @SuppressLint("SetJavaScriptEnabled") // Required for Pulse's React application.
+    private void loadPage(String path) {
         destroyBrowser();
         Server current = server;
         WebView view = new WebView(this);
@@ -226,9 +289,10 @@ public final class MainActivity extends ComponentActivity {
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        settings.setUserAgentString(settings.getUserAgentString() + " PulseAndroid/1.0");
+        settings.setUserAgentString(settings.getUserAgentString() + " PulseAndroid/1.1");
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, false);
         attachments.register(view, current);
+        push.register(view, current);
         view.setWebViewClient(new Client(current));
         view.setWebChromeClient(new WebChromeClient() {
             @Override public void onProgressChanged(WebView source, int value) {
@@ -246,10 +310,11 @@ public final class MainActivity extends ComponentActivity {
         view.setDownloadListener((url, agent, content, type, length) ->
                 Toast.makeText(this, R.string.update_webview, Toast.LENGTH_LONG).show());
         showBrowser();
-        view.loadUrl(current.origin + "/mail");
+        view.loadUrl(current.origin + path);
     }
 
     private void destroyBrowser() {
+        push.detach();
         if (web == null) return;
         WebView previous = web;
         web = null;
@@ -290,6 +355,7 @@ public final class MainActivity extends ComponentActivity {
 
         @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
             if (view == web) {
+                push.detach();
                 page.removeView(view);
                 web = null;
                 view.destroy();
@@ -308,6 +374,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     @Override protected void onDestroy() {
+        unregisterReceiver(refreshToken);
         attachments.release();
         destroyBrowser();
         super.onDestroy();

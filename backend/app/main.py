@@ -25,6 +25,7 @@ from app.integrations.amocrm_live import (
     make_amo_import_handler,
     make_amo_import_report_handler,
 )
+from app.integrations.android_push import load_android_push
 from app.integrations.channels.base import ChannelAdapter
 from app.integrations.dadata_bulk import DADATA_JOB_TYPE, make_dadata_handler
 from app.integrations.mcp_oauth import router as mcp_oauth_router
@@ -150,6 +151,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             imap_poller_factory=channel_factory.build_imap_poller,
             attachment_storage=attachment_storage,
             web_push_sender=web_push_sender,
+            android_push_sender=load_android_push(settings, http_client, cipher, SessionLocal),
             extra_handlers={
                 **mail_runtime.registry(),
                 DADATA_JOB_TYPE: make_dadata_handler(cipher, http_client),

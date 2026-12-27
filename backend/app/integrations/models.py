@@ -630,6 +630,20 @@ class WebPushSubscription(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     last_error: Mapped[str | None] = mapped_column(sa.String(500))
 
 
+class AndroidPushSubscription(TimestampMixin, Base):
+    """One encrypted device registration per CRM session."""
+
+    __tablename__ = "android_push_subscriptions"
+
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        UUID_TYPE, sa.ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True
+    )
+    token_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False, unique=True)
+    binding_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    encrypted_subscription: Mapped[bytes] = mapped_column(sa.LargeBinary, nullable=False)
+    encryption_key_id: Mapped[str] = mapped_column(sa.String(100), nullable=False)
+
+
 class PurchaseSchedule(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "purchase_schedules"
     __table_args__ = (

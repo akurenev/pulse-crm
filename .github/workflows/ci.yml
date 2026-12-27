@@ -57,6 +57,11 @@ jobs:
         run: mypy backend/app
       - name: Validate local Compose
         run: docker compose config --quiet
+      - name: Validate optional Android push configuration
+        env:
+          PULSE_FCM_CLIENT_FILE: /tmp/example-client.json
+          PULSE_FCM_CREDENTIALS_FILE: /tmp/example-service-account.json
+        run: docker compose -f docker-compose.yml -f docker-compose.fcm.yml config --quiet
       - uses: docker/setup-buildx-action@v3
       - name: Build S3-compatible MinIO
         uses: docker/build-push-action@v6
@@ -94,6 +99,21 @@ jobs:
         run: alembic -c backend/alembic.ini check
       - name: Test
         run: python -m pytest backend/tests
+
+  android:
+    name: Android checks without signing credentials
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Verify Android client
+        run: gradle -p android :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 
   frontend:
     name: Frontend
