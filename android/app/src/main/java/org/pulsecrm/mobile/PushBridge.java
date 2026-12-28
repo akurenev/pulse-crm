@@ -99,6 +99,7 @@ final class PushBridge {
             try {
                 JSONObject response = new JSONObject().put("id", id).put("state", state)
                         .put("binding", binding).put("token", token).put("error", error);
+                if ("on".equals(state)) response.put("mailSubjectSupported", true);
                 reply.postMessage(response.toString());
             } catch (JSONException | RuntimeException ignored) {
                 // React may have navigated away while the permission sheet was open.
@@ -130,7 +131,8 @@ final class PushBridge {
             } else PushStore.disable(activity);
         }
         Request request = new Request(input, reply);
-        boolean enabled = prefs.contains("binding");
+        String currentBinding = prefs.getString("binding", null);
+        boolean enabled = currentBinding != null;
         boolean allowed = PushStore.allowed(activity);
         switch (action) {
             case "disable":
@@ -157,7 +159,7 @@ final class PushBridge {
                 else if (enabled && allowed && action.equals("sync")) registerDevice(request);
                 else if (!allowed && (enabled || prefs.getBoolean("denied", false)
                         || Build.VERSION.SDK_INT < 33)) request.send("blocked", null, null, null);
-                else request.send(enabled ? "on" : "off", null, null, null);
+                else request.send(enabled ? "on" : "off", null, currentBinding, null);
                 break;
             case "enable":
                 if (pending != null) {

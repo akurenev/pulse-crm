@@ -28,6 +28,7 @@ from app.integrations.secrets import SecretCipher
 from app.integrations.web_push import (
     WebPushDeliveryError,
     is_trusted_test_push_delivery,
+    mail_subject_for_push,
     push_url,
     trusted_personal_mail_push_ids,
 )
@@ -236,11 +237,17 @@ class AndroidPushSender:
             rows: list[tuple[Device, Session]] = [
                 (row.AndroidPushSubscription, row.Session) for row in result_rows
             ]
+            subject = None
+            if any(device.show_mail_subject for device, _ in rows):
+                subject = await mail_subject_for_push(db, delivery)
         url = f"https://fcm.googleapis.com/v1/projects/{self.firebase.project_id}/messages:send"
 
         async def send_one(device: Device, session: Session) -> str:
             try:
                 token, binding = decrypt_device(device, session, self._cipher)
+                data = _data(delivery, binding)
+                if device.show_mail_subject and subject:
+                    data["mail_subject"] = subject
                 response = await self._client.post(
                     url,
                     headers={"Authorization": f"Bearer {bearer}"},
@@ -249,7 +256,7 @@ class AndroidPushSender:
                     json={
                         "message": {
                             "token": token,
-                            "data": _data(delivery, binding),
+                            "data": data,
                             "android": {
                                 "priority": "HIGH",
                                 "ttl": "60s",

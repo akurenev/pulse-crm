@@ -2,6 +2,7 @@
     <string name="app_name">Pulse CRM</string>
     <string name="push_channel">Письма и напоминания</string>
     <string name="push_mail">Новое письмо в CRM</string>
+    <string name="push_mail_title">Новое письмо</string>
     <string name="push_task">Напоминание о задаче</string>
     <string name="push_deal">Обновление по сделке</string>
     <string name="push_test">Проверка прошла. Уведомления Android работают.</string>

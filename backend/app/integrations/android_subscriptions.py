@@ -26,9 +26,7 @@ def _aad(session: Session, digest: str) -> bytes:
     return f"android:{session.workspace_id}:{session.user_id}:{session.id}:{digest}".encode()
 
 
-def active_devices(
-    workspace_id: uuid.UUID, user_id: uuid.UUID, now: datetime
-) -> sa.Select[Any]:
+def active_devices(workspace_id: uuid.UUID, user_id: uuid.UUID, now: datetime) -> sa.Select[Any]:
     # SQLAlchemy 2.0 and 2.1 use different generics for multi-entity selects.
     return cast(
         sa.Select[Any],
@@ -78,15 +76,18 @@ async def register_android_device(
     if current is None:
         raise ValueError("session expired")
     digest = _digest(token)
+    binding_hash = _digest(binding)
     encrypted = cipher.encrypt(
         json.dumps({"token": token, "binding": binding}), associated_data=_aad(session, digest)
     )
     # A new FCM token replaces the old one for this login. A reused token can
     # belong to only one login across all tenants, even after a user switch.
-    await db.execute(sa.delete(Device).where(Device.session_id == current))
+    await db.execute(
+        sa.delete(Device).where(Device.session_id == current, Device.token_hash != digest)
+    )
     values = dict(
         session_id=current,
-        binding_hash=_digest(binding),
+        binding_hash=binding_hash,
         encrypted_subscription=encrypted,
         encryption_key_id=cipher.key_id,
         updated_at=now,
@@ -94,7 +95,18 @@ async def register_android_device(
     insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
     statement = insert(Device).values(token_hash=digest, **values)
     await db.execute(
-        statement.on_conflict_do_update(index_elements=[Device.token_hash], set_=values)
+        statement.on_conflict_do_update(
+            index_elements=[Device.token_hash],
+            set_={
+                **values,
+                # Preserve consent only on an unchanged, still-active registration.
+                "show_mail_subject": sa.and_(
+                    Device.session_id == current,
+                    Device.binding_hash == binding_hash,
+                    Device.show_mail_subject,
+                ),
+            },
+        )
     )
     stale = (
         sa.select(Session.id)

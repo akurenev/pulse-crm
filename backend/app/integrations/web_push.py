@@ -25,6 +25,7 @@ from app.integrations.models import (
     WebPushSubscription,
 )
 from app.integrations.secrets import SecretCipher, SecretCipherError
+from app.mail.models import MailAccount, MailFolder, MailMessage
 from app.models import DeliveryStatus, OutboxEvent, User
 from app.services.jobs import SessionFactory
 
@@ -36,6 +37,7 @@ TEST_PUSH_BODY = "Тестовое push-уведомление. Уведомле
 PERSONAL_MAIL_PUSH_SUBJECT = "Новое письмо"
 PERSONAL_MAIL_PUSH_BODY = "Получено новое письмо."
 PERSONAL_MAIL_PUSH_PREFIX = "web-push:mail:"
+MAIL_SUBJECT_LIMIT = 140
 
 
 class WebPushDeliveryError(RuntimeError):
@@ -143,6 +145,42 @@ def trusted_personal_mail_push_ids(
     return parsed_account_id, parsed_message_id
 
 
+async def mail_subject_for_push(
+    session: AsyncSession, delivery: NotificationDelivery
+) -> str | None:
+    """Fetch only the subject at dispatch time. Never put it in the outbox or delivery."""
+    ids = trusted_personal_mail_push_ids(delivery)
+    if ids is None:
+        return None
+    account_id, message_id = ids
+    subject = await session.scalar(
+        sa.select(MailMessage.subject)
+        .join(MailAccount, MailAccount.id == MailMessage.account_id)
+        .join(MailFolder, MailFolder.id == MailMessage.folder_id)
+        .where(
+            MailMessage.id == message_id,
+            MailMessage.account_id == account_id,
+            MailMessage.workspace_id == delivery.workspace_id,
+            MailMessage.direction == "inbound",
+            MailMessage.status == "received",
+            MailAccount.owner_id == delivery.recipient_id,
+            MailAccount.workspace_id == delivery.workspace_id,
+            MailAccount.status.in_(("active", "degraded")),
+            MailFolder.workspace_id == delivery.workspace_id,
+            MailFolder.account_id == account_id,
+            MailFolder.kind == "inbox",
+        )
+    )
+    if not subject:
+        return None
+    # Mail headers are untrusted. Remove line breaks and invisible direction overrides.
+    line = "".join(char if char.isprintable() else " " for char in subject)
+    line = " ".join(line.split())
+    if len(line) > MAIL_SUBJECT_LIMIT:
+        return line[: MAIL_SUBJECT_LIMIT - 1].rstrip() + "…"
+    return line or None
+
+
 def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
@@ -247,6 +285,16 @@ async def register_subscription(
             set_={
                 "workspace_id": workspace_id,
                 "user_id": user_id,
+                # A browser endpoint can be reassigned on a shared device.
+                "show_mail_subject": sa.case(
+                    (
+                        _active_subscription_predicate(
+                            workspace_id=workspace_id, user_id=user_id, now=current_time
+                        ),
+                        WebPushSubscription.show_mail_subject,
+                    ),
+                    else_=False,
+                ),
                 "encrypted_subscription": encrypted,
                 "encryption_key_id": cipher.key_id,
                 "expiration_time": expiration_time,
@@ -561,10 +609,14 @@ def push_url(delivery: NotificationDelivery) -> str:
     return DEFAULT_WEB_PUSH_URL
 
 
-def build_web_push_payload(delivery: NotificationDelivery) -> str:
+def build_web_push_payload(
+    delivery: NotificationDelivery, *, mail_subject: str | None = None
+) -> str:
     title = _truncate_utf8(delivery.subject or "Pulse CRM", 240)
     body = _truncate_utf8(delivery.body, 2_600)
     safe_url = push_url(delivery)
+    if mail_subject and trusted_personal_mail_push_ids(delivery):
+        body = mail_subject
     while True:
         payload = json.dumps(
             {
@@ -631,11 +683,9 @@ class WebPushSender:
             or delivery.recipient_id is None
         ):
             raise WebPushDeliveryError("web push delivery has an invalid recipient")
-        subscriptions = await self._active_subscriptions(
-            workspace_id=delivery.workspace_id,
-            user_id=delivery.recipient_id,
-        )
+        subscriptions, subject = await self._dispatch_targets(delivery)
         payload = build_web_push_payload(delivery)
+        preview = build_web_push_payload(delivery, mail_subject=subject) if subject else payload
 
         async def send_one(
             subscription: WebPushSubscription,
@@ -654,7 +704,7 @@ class WebPushSender:
                 # fresh mapping is mandatory for every device.
                 await self.webpush_call(
                     subscription_info=info,
-                    data=payload,
+                    data=preview if subscription.show_mail_subject else payload,
                     vapid_private_key=self.vapid_private_key,
                     vapid_claims={"sub": self.vapid_subject},
                     ttl=60,
@@ -701,12 +751,10 @@ class WebPushSender:
             sent_at=self.now(),
         )
 
-    async def _active_subscriptions(
-        self,
-        *,
-        workspace_id: uuid.UUID,
-        user_id: uuid.UUID,
-    ) -> tuple[WebPushSubscription, ...]:
+    async def _dispatch_targets(
+        self, delivery: NotificationDelivery
+    ) -> tuple[tuple[WebPushSubscription, ...], str | None]:
+        assert delivery.recipient_id is not None
         current_time = self.now()
         async with self.session_factory() as session:
             subscriptions = tuple(
@@ -715,8 +763,8 @@ class WebPushSender:
                         sa.select(WebPushSubscription)
                         .where(
                             _active_subscription_predicate(
-                                workspace_id=workspace_id,
-                                user_id=user_id,
+                                workspace_id=delivery.workspace_id,
+                                user_id=delivery.recipient_id,
                                 now=current_time,
                             )
                         )
@@ -724,7 +772,10 @@ class WebPushSender:
                     )
                 ).all()
             )
-        return subscriptions
+            subject = None
+            if any(device.show_mail_subject for device in subscriptions):
+                subject = await mail_subject_for_push(session, delivery)
+        return subscriptions, subject
 
     def _decrypt_subscription(self, subscription: WebPushSubscription) -> dict[str, Any]:
         raw = self.cipher.decrypt(
@@ -766,12 +817,16 @@ class WebPushSender:
                     }
                     if succeeded:
                         values["last_success_at"] = current_time
+                    if not active:
+                        values["show_mail_subject"] = False
                     await session.execute(
                         sa.update(WebPushSubscription)
                         .where(
                             WebPushSubscription.id == subscription.id,
                             WebPushSubscription.workspace_id == subscription.workspace_id,
                             WebPushSubscription.user_id == subscription.user_id,
+                            WebPushSubscription.encrypted_subscription
+                            == subscription.encrypted_subscription,
                         )
                         .values(**values)
                     )
@@ -800,6 +855,7 @@ __all__ = [
     "enqueue_personal_mail_push_delivery",
     "has_active_subscription",
     "is_trusted_test_push_delivery",
+    "mail_subject_for_push",
     "mirror_delivered_in_app_notification",
     "register_subscription",
     "subscription_aad",

@@ -7,6 +7,8 @@ import java.util.regex.Pattern;
 final class PushRoute {
     private static final Pattern ID = Pattern.compile(
             "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+    private static final Pattern SEPARATORS = Pattern.compile("[\\p{Z}\\p{C}]+");
+    private static final int SUBJECT_LIMIT = 140;
 
     private PushRoute() {}
 
@@ -26,6 +28,17 @@ final class PushRoute {
 
     static boolean bound(String current, String supplied) {
         return current != null && current.matches("[a-f0-9]{32}") && current.equals(supplied);
+    }
+
+    // Keep untrusted mail text single-line and free of bidi overrides. Count Unicode
+    // code points so a supplementary character at the boundary is never split.
+    static String mailSubject(String kind, String value) {
+        if (!"mail".equals(kind) || value == null
+                || value.codePoints().anyMatch(c -> Character.getType(c) == Character.SURROGATE)) return null;
+        String subject = SEPARATORS.matcher(value).replaceAll(" ").trim();
+        if (subject.isEmpty()) return null;
+        if (subject.codePointCount(0, subject.length()) <= SUBJECT_LIMIT) return subject;
+        return subject.substring(0, subject.offsetByCodePoints(0, SUBJECT_LIMIT - 1)).trim() + "…";
     }
 
     // One delivery may be retried when another phone is offline. Keep only

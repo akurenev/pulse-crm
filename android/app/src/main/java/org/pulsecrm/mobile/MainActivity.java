@@ -289,7 +289,7 @@ public final class MainActivity extends ComponentActivity {
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        settings.setUserAgentString(settings.getUserAgentString() + " PulseAndroid/1.1");
+        settings.setUserAgentString(settings.getUserAgentString() + " PulseAndroid/" + BuildConfig.VERSION_NAME);
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, false);
         attachments.register(view, current);
         push.register(view, current);

@@ -625,6 +625,9 @@ class WebPushSubscription(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     encryption_key_id: Mapped[str] = mapped_column(sa.String(100), nullable=False)
     expiration_time: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     is_active: Mapped[bool] = mapped_column(sa.Boolean, default=True, nullable=False)
+    show_mail_subject: Mapped[bool] = mapped_column(
+        sa.Boolean, default=False, server_default=sa.false(), nullable=False
+    )
     disabled_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     last_success_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(sa.String(500))
@@ -640,6 +643,9 @@ class AndroidPushSubscription(TimestampMixin, Base):
     )
     token_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False, unique=True)
     binding_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    show_mail_subject: Mapped[bool] = mapped_column(
+        sa.Boolean, default=False, server_default=sa.false(), nullable=False
+    )
     encrypted_subscription: Mapped[bytes] = mapped_column(sa.LargeBinary, nullable=False)
     encryption_key_id: Mapped[str] = mapped_column(sa.String(100), nullable=False)
 

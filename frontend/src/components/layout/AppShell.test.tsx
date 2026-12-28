@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { PropsWithChildren } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,8 +15,16 @@ const { apiGetMock, authState, logoutMock, refreshSessionMock } = vi.hoisted(() 
 }));
 
 vi.mock("../../lib/api", () => ({
-  api: { get: apiGetMock },
+  api: { get: apiGetMock, post: async () => ({ show_mail_subject: false }) },
   remoteEnabled: true,
+}));
+
+vi.mock("../../lib/web-push", () => ({
+  getCurrentPushSubscription: async () => ({ endpoint: "https://push.example.test/device" }),
+  getWebPushSupport: () => "supported",
+  isIosDevice: () => false,
+  isStandalonePwa: () => false,
+  syncCurrentWebPush: async () => true,
 }));
 
 vi.mock("../../state/auth-store", () => ({
@@ -121,6 +130,27 @@ afterEach(() => {
   vi.restoreAllMocks();
   if (originalEventSource) Object.defineProperty(globalThis, "EventSource", originalEventSource);
   else Reflect.deleteProperty(globalThis, "EventSource");
+});
+
+it("reaches the mail subject switch with Tab in the notification menu", async () => {
+  vi.useRealTimers();
+  try {
+    apiGetMock.mockImplementation(async (url) => url === "/push/config" ? { enabled: true, public_key: "test" } : []);
+    const user = userEvent.setup();
+    renderShell();
+    await user.click(screen.getAllByRole("button", { name: "Уведомления" })[0]);
+    const toggle = await screen.findByRole("switch", { name: "Показывать тему письма" });
+    await user.tab();
+    expect(toggle).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Выключить" })).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(toggle).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).toBeNull();
+  } finally {
+    vi.useFakeTimers();
+  }
 });
 
 describe("AppShell realtime refresh", () => {

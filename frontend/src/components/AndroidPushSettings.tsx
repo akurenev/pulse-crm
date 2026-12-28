@@ -1,5 +1,6 @@
 import { BellOff, Check, LoaderCircle, Send } from "lucide-react";
 
+import { PushMailSubject } from "./PushMailSubject";
 import type { AndroidPushControl } from "./useAndroidPush";
 
 const messages = {
@@ -28,6 +29,8 @@ export function AndroidPushSettings({ control }: { control: AndroidPushControl }
       <strong>{label}</strong>
     </div>
     <p>{hint}</p>
+    {state === "on" && action !== "sync" && action !== "disable" &&
+      <PushMailSubject key={control.owner} androidOwner={control.owner} disabled={busy} />}
     {error && <small className="push-settings__error" role="alert">{error}</small>}
     {feedback && <small className="push-settings__success" role="status">{feedback}</small>}
     <div className="push-settings__actions">

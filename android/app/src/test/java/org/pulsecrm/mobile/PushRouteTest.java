@@ -31,6 +31,31 @@ public class PushRouteTest {
         assertFalse(PushRoute.bound("", ""));
     }
 
+    @Test public void subjectIsOptionalAndOnlyForIncomingMail() {
+        assertNull(PushRoute.mailSubject("mail", null));
+        assertNull(PushRoute.mailSubject("mail", ""));
+        assertNull(PushRoute.mailSubject("mail", " \r\n\t\u00a0\u200b\u202e\u2066"));
+        assertNull(PushRoute.mailSubject("mail", "Повреждено\ud800"));
+        for (String kind : new String[]{"general", "task", "deal", "test", "other", null}) {
+            assertNull(PushRoute.mailSubject(kind, "Тема"));
+        }
+    }
+
+    @Test public void subjectIsOnePlainLineWithoutHiddenControls() {
+        assertEquals("Re: План встречи на март", PushRoute.mailSubject("mail",
+                " \u202eRe:\tПлан\r\nвстречи\u2028на\u0000\u2066март\u2069 "));
+        assertEquals("Цена < 10", PushRoute.mailSubject("mail", "Цена < 10"));
+    }
+
+    @Test public void truncatesAfterNormalizationWithoutSplittingASurrogatePair() {
+        String prefix = "я".repeat(139);
+        assertEquals(prefix + "📨", PushRoute.mailSubject("mail", "  " + prefix + "📨"));
+        assertEquals(prefix + "…", PushRoute.mailSubject("mail", prefix + "📨 ещё"));
+        String symbols = "📨".repeat(139);
+        assertEquals(symbols + "…", PushRoute.mailSubject("mail", symbols + "ещё"));
+        assertEquals("a".repeat(138) + "…", PushRoute.mailSubject("mail", "a".repeat(138) + "\r\n хвост"));
+    }
+
     @Test public void ignoresRetriesAndKeepsBoundedHistory() {
         String recent = "";
         for (int i = 0; i < 130; i++) {

@@ -15,7 +15,7 @@ import {
   Users,
 } from "lucide-react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type KeyboardEvent } from "react";
 
 import { users } from "../../data/demo";
 import { api, remoteEnabled } from "../../lib/api";
@@ -147,6 +147,22 @@ const demoNotifications: ApiInAppNotification[] = [
   { id: "notice-3", subject: "Следующая покупка", body: "Поставка для «Север Кофе» через 7 дней.", delivered_at: new Date(Date.now() - 7_200_000).toISOString(), created_at: new Date(Date.now() - 7_200_000).toISOString() },
 ];
 
+// Radix normally swallows Tab in a menu. Include the push controls in the
+// focus cycle and leave arrow navigation between notifications to Radix.
+function focusNotificationControl(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) return;
+  const menu = event.currentTarget;
+  if (!menu.querySelector(".push-subject")) return;
+  const controls = Array.from(menu.querySelectorAll<HTMLElement>(".push-settings button:enabled"));
+  if (!controls.length) return;
+  const item = menu.querySelector<HTMLElement>('[role="menuitem"]:focus') ?? menu.querySelector<HTMLElement>('[role="menuitem"]');
+  if (item) controls.push(item);
+  const index = controls.findIndex((element) => element === event.target);
+  const next = event.shiftKey ? (index <= 0 ? controls.length - 1 : index - 1) : (index + 1) % controls.length;
+  event.preventDefault();
+  controls[next].focus();
+}
+
 function NotificationCenter({ size, androidPush }: { size: number; androidPush: AndroidPushControl | null }) {
   const notificationsQuery = useQuery({
     queryKey: ["notifications"],
@@ -161,7 +177,7 @@ function NotificationCenter({ size, androidPush }: { size: number; androidPush: 
         {notifications.length ? <span>{Math.min(99, notifications.length)}</span> : null}
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content className="notification-menu" align="end" sideOffset={8}>
+        <DropdownMenu.Content className="notification-menu" align="end" sideOffset={8} onKeyDown={focusNotificationControl}>
           <header><strong>Уведомления</strong><small>{notifications.length ? `${notifications.length} последних` : "Новых событий нет"}</small></header>
           {androidPush ? <AndroidPushSettings control={androidPush} /> : <PushNotificationSettings />}
           <div>

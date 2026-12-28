@@ -21,6 +21,7 @@ interface NativeReply {
   id: string;
   state: "on" | "off" | "blocked" | "error";
   binding?: string;
+  mailSubjectSupported?: boolean;
   token?: string;
   error?: "play_services" | "firebase" | "restart" | "unavailable";
 }
@@ -93,6 +94,18 @@ export async function disableAndroidPush(owner = "", localOnly = false) {
 
 export async function openAndroidSettings(owner: string) {
   await request("settings", owner);
+}
+
+// Read the current installation on each change instead of retaining a binding
+// across sign-ins, token rotations or re-enabling notifications.
+export async function androidMailSubjectBinding(owner: string): Promise<string | null> {
+  const status = await request("status", owner);
+  if (status.state !== "on") throw new Error("Android push inactive");
+  if (status.mailSubjectSupported !== true) return null;
+  if (typeof status.binding !== "string" || !/^[0-9a-f]{32}$/i.test(status.binding)) {
+    throw new Error("Android push unavailable");
+  }
+  return status.binding;
 }
 
 export async function registerAndroidPush(owner: string, action: "sync" | "enable", signal: AbortSignal): Promise<AndroidPushState> {

@@ -38,6 +38,14 @@ public final class PushMessages extends FirebaseMessagingService {
         }
     }
 
+    private static NotificationCompat.Builder generic(Context context, String kind) {
+        return new NotificationCompat.Builder(context, PushStore.CHANNEL)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setColor(Color.rgb(79, 70, 245))
+                .setContentTitle(context.getString(R.string.app_name))
+                .setContentText(context.getString(text(kind)));
+    }
+
     @SuppressLint("MissingPermission") // areNotificationsEnabled plus a permission-race guard below.
     static void show(Context context, String sender, Map<String,String> data) {
         String kind = data.get("kind"), url = data.get("url"), tag = data.get("tag");
@@ -57,13 +65,18 @@ public final class PushMessages extends FirebaseMessagingService {
                     .putExtra("binding", binding).putExtra("tag", tag);
             PendingIntent tap = PendingIntent.getActivity(context, tag.hashCode(), open,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-            NotificationCompat.Builder notification = new NotificationCompat.Builder(context, PushStore.CHANNEL)
-                    .setSmallIcon(R.drawable.ic_notification)
-                    .setContentTitle(context.getString(R.string.app_name))
-                    .setContentText(context.getString(text(kind)))
+            NotificationCompat.Builder notification = generic(context, kind)
                     .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                    .setColor(Color.rgb(79, 70, 245)).setOnlyAlertOnce(true)
+                    .setOnlyAlertOnce(true)
                     .setContentIntent(tap);
+            String subject = PushRoute.mailSubject(kind, data.get("mail_subject"));
+            if (subject != null) {
+                // The lock-screen fallback is independent of the private text and style.
+                notification.setPublicVersion(generic(context, kind).build())
+                        .setContentTitle(context.getString(R.string.push_mail_title))
+                        .setContentText(subject)
+                        .setStyle(new NotificationCompat.BigTextStyle().bigText(subject));
+            }
             try {
                 context.getSystemService(NotificationManager.class).notify(tag, 1, notification.build());
                 prefs.edit().putString("recent", recent).apply();

@@ -31,6 +31,8 @@ const commands = () => bridge.postMessage.mock.calls.map(([raw]) => JSON.parse(r
 let subscribed: boolean;
 let blocked: boolean;
 let removal: string | undefined;
+let supported: boolean;
+let statusBinding: string | undefined;
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -40,6 +42,8 @@ beforeEach(() => {
   subscribed = false;
   blocked = false;
   removal = undefined;
+  supported = false;
+  statusBinding = undefined;
   bridge.postMessage.mockImplementation((data) => {
     const { id, action } = JSON.parse(data);
     if (action === "enable") subscribed = true;
@@ -50,7 +54,12 @@ beforeEach(() => {
     if (action === "removed") removal = undefined;
     const state = blocked ? "blocked" : subscribed ? "on" : "off";
     bridge.onmessage?.(new MessageEvent("message", {
-      data: JSON.stringify({ id, state, binding: subscribed ? binding : removal, token: state === "on" ? device.token : undefined }),
+      data: JSON.stringify({
+        id, state,
+        binding: subscribed ? (action === "status" ? statusBinding : binding) : removal,
+        mailSubjectSupported: action === "status" && supported ? true : undefined,
+        token: state === "on" && action !== "status" ? device.token : undefined,
+      }),
     }));
   });
 });
@@ -65,8 +74,11 @@ describe("Android push", () => {
     expect(commands().map((command) => command.action)).toEqual(["status"]);
     expect(api.post).not.toHaveBeenCalled();
     await user.click(enable);
-    expect(commands().at(-1)).toMatchObject({ action: "enable", owner: "demo:employee", firebase });
+    expect(commands()).toContainEqual(expect.objectContaining({ action: "enable", owner: "demo:employee", firebase }));
     expect(api.post).toHaveBeenCalledWith("/push/android/subscriptions", device);
+    expect(await screen.findByText(/Чтобы показывать тему письма, обновите приложение/)).toBeVisible();
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(api.post).toHaveBeenCalledTimes(1);
     await user.click(await screen.findByRole("button", { name: "Проверить" }));
     expect(api.post).toHaveBeenCalledWith("/push/test", {});
     expect(await screen.findByText(/поставлена в очередь/)).toBeVisible();
@@ -76,6 +88,42 @@ describe("Android push", () => {
     await user.click(screen.getByRole("button", { name: "Выключить" }));
     expect(api.delete).toHaveBeenCalledWith("/push/android/subscriptions", { binding });
     expect(await screen.findByRole("button", { name: "Включить" })).toBeVisible();
+  });
+
+  it("uses only the current status binding to read and change Android mail subjects", async () => {
+    const user = userEvent.setup();
+    subscribed = true;
+    supported = true;
+    statusBinding = "b".repeat(32);
+    vi.mocked(api.post).mockResolvedValue({ show_mail_subject: true });
+    render(<Panel />);
+    const toggle = await screen.findByRole("switch", { name: "Показывать тему письма" });
+    expect(toggle).toBeChecked();
+    expect(toggle).toHaveAccessibleDescription(/экране блокировки.*Firebase/);
+    const url = "/push/android/subscriptions/mail-subject";
+    expect(api.post).toHaveBeenLastCalledWith(url, { binding: statusBinding });
+    expect(document.body.innerHTML).not.toContain(statusBinding);
+    expect(document.body.innerHTML).not.toContain(device.token);
+
+    const previous = commands().length;
+    vi.mocked(api.post).mockResolvedValueOnce({ show_mail_subject: false });
+    await user.click(toggle);
+    expect(commands()).toHaveLength(previous + 1);
+    expect(commands().at(-1)).toMatchObject({ action: "status", owner: "demo:employee" });
+    expect(api.post).toHaveBeenLastCalledWith(url, { binding: statusBinding, show_mail_subject: false });
+    await waitFor(() => expect(toggle).not.toBeChecked());
+  });
+
+  it("never falls back to a token or a stale binding for a malformed status", async () => {
+    subscribed = true;
+    supported = true;
+    statusBinding = "invalid-test-binding";
+    render(<Panel />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Не удалось проверить");
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(document.body.innerHTML).not.toContain(statusBinding);
+    expect(api.post).toHaveBeenCalledTimes(1);
+    expect(api.post).toHaveBeenCalledWith("/push/android/subscriptions", device);
   });
 
   it("resynchronizes when Firebase rotates the token and cleans up on logout", async () => {

@@ -419,8 +419,9 @@ async def test_android_and_browser_independent_and_private(
     assert fcm.requests[0]["data"]["kind"] == "task" and "Private" not in str(fcm.requests)
 
 
-async def test_private_android_mail_does_not_leak_message_or_mailbox(
-    registered: dict[str, str], fcm: SimpleNamespace
+@pytest.mark.parametrize("preview", [False, True])
+async def test_android_mail_shares_only_the_opted_in_subject(
+    registered: dict[str, str], fcm: SimpleNamespace, preview: bool
 ) -> None:
     async with SessionLocal() as db, db.begin():
         session = (await db.scalars(sa.select(Session))).one()
@@ -461,13 +462,19 @@ async def test_private_android_mail_does_not_leak_message_or_mailbox(
             db, workspace_id=workspace, user_id=user, account_id=account.id, message_id=message.id
         )
         assert delivery and delivery.channel == "android_push"
+        if preview:
+            # Read this device's choice when sending, not when queuing.
+            await db.execute(sa.update(Device).values(show_mail_subject=True))
     await fcm.handlers.deliver_notification(_job(delivery))
     assert fcm.requests[0]["data"] == {
         "kind": "mail",
         "binding": BINDING,
         "url": "/mail",
         "tag": f"notification:{delivery.id}",
+        **({"mail_subject": "Example subject"} if preview else {}),
     }
+    assert "Example subject" not in delivery.body
+    assert "Example body" not in str(fcm.requests)
 
 
 async def test_android_token_moves_to_new_login_and_stale_delete_cannot_remove_it(

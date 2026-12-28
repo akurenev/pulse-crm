@@ -14,6 +14,7 @@ import {
   syncCurrentWebPush,
 } from "../lib/web-push";
 import type { ApiPushConfig } from "../types/api";
+import { PushMailSubject } from "./PushMailSubject";
 
 const PUSH_CONFIG_QUERY_KEY = ["push", "config"] as const;
 
@@ -158,7 +159,7 @@ export function PushNotificationSettings() {
   } else if (subscribed) {
     status = "Push-уведомления включены";
     statusTone = "on";
-    hint = "Напоминания будут приходить на это устройство.";
+    hint = "Новые письма и напоминания приходят на это устройство.";
   }
 
   return (
@@ -170,6 +171,8 @@ export function PushNotificationSettings() {
         <strong>{status}</strong>
       </div>
       <p>{hint}</p>
+      {statusTone === "on" && !subscriptionQuery.isFetching && action !== "disable" &&
+        <PushMailSubject disabled={busy} />}
       {ios && standalone ? <small className="push-settings__ios">Push поддерживаются в PWA на iOS 16.4 и новее.</small> : null}
       {actionError ? <small className="push-settings__error" role="alert">{actionError}</small> : null}
       {feedback ? <small className="push-settings__success" role="status">{feedback}</small> : null}
