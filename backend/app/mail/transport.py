@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from app.config import get_settings
+from app.mail.diagnostics import IMAP_PORTS, SMTP_PORTS, MailProblem
 
 MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 MAX_OUTBOUND_BYTES = 30 * 1024 * 1024
@@ -38,6 +39,10 @@ class AccountSettings(Protocol):
 
 class MailTransportError(RuntimeError):
     """Redacted failure safe for durable job records and the account screen."""
+
+    def __init__(self, message: str, problem: MailProblem = MailProblem.SERVER) -> None:
+        super().__init__(message)
+        self.problem = problem
 
 
 class MailDeliveryUncertain(MailTransportError):
@@ -71,6 +76,7 @@ class FolderSnapshot:
     messages: tuple[RemoteMessage, ...]
     existing_uids: frozenset[int]
     flags: Mapping[int, frozenset[str]]
+    deferred_uids: frozenset[int] = frozenset()
 
 
 def _quoted(value: str) -> str:
@@ -142,9 +148,9 @@ def parse_folder_line(line: bytes) -> RemoteFolder | None:
     return RemoteFolder(name, _decode_mailbox(name), _folder_kind(name, flags))
 
 
-def _ok(response: tuple[str, Any]) -> Any:
+def _ok(response: tuple[str, Any], problem: MailProblem = MailProblem.SERVER) -> Any:
     if response[0] != "OK":
-        raise MailTransportError("Mail server rejected the operation")
+        raise MailTransportError("Mail server rejected the operation", problem)
     return response[1]
 
 
@@ -157,8 +163,74 @@ def _uidvalidity(client: imaplib.IMAP4) -> int:
 
 
 def _search(client: imaplib.IMAP4, *criteria: str) -> list[int]:
-    data = _ok(client.uid("SEARCH", *criteria))
-    return [int(value) for value in (data[0] or b"").split()]
+    data = _ok(client.uid("SEARCH", *criteria), MailProblem.SEARCH)
+    # imaplib uses [None] for a missing untagged reply, [b""] for an empty folder.
+    # A missing reply must never be interpreted as permission to clear the cache.
+    if not data or not all(isinstance(line, bytes) for line in data):
+        raise MailTransportError("Missing SEARCH response", MailProblem.SEARCH)
+    try:
+        return [int(value) for line in data for value in line.split()]
+    except ValueError:
+        raise MailTransportError("Invalid SEARCH response", MailProblem.SEARCH) from None
+
+
+def _fetch_visible(
+    client: imaplib.IMAP4,
+    uids: list[int],
+    fields: str,
+    visible: set[int],
+    deleted: set[int],
+) -> list[Any]:
+    sequence = ",".join(map(str, uids))
+    response = client.uid("FETCH", sequence, fields)
+    if response[0] == "OK" and any(response[1]):
+        if "BODY.PEEK" not in fields:
+            return list(response[1])
+        requested = []
+        for index, item in enumerate(response[1]):
+            if not isinstance(item, tuple) or len(item) != 2:
+                continue
+            header, body = item
+            if not isinstance(header, bytes) or not isinstance(body, bytes):
+                continue
+            # imaplib splits a literal from its trailing attributes. Only a
+            # space-prefixed continuation belongs to this FETCH. An unsolicited
+            # flag update starts with a new message sequence number.
+            if header.endswith(b"}") and index + 1 < len(response[1]):
+                tail = response[1][index + 1]
+                if isinstance(tail, bytes) and tail.startswith(b" "):
+                    header += tail
+            match = re.search(rb"\bUID (\d+)\b", header, re.I)
+            if match and int(match.group(1)) in uids:
+                requested.append((header, body))
+        if requested:
+            return requested
+        response = ("OK", [None])
+    # Another client may have moved or deleted a message since SEARCH. Only
+    # suppress a rejection after verifying the UID disappeared or was flagged.
+    present = set(_search(client, "UID", sequence))
+    if present:
+        deleted.update(_search(client, "UID", sequence, "DELETED"))
+    remaining = [uid for uid in uids if uid in present and uid not in deleted]
+    visible.difference_update(set(uids).difference(remaining))
+    if not remaining:
+        return []
+    if len(remaining) < len(uids):
+        response = client.uid("FETCH", ",".join(map(str, remaining)), fields)
+    data = _ok(response, MailProblem.FETCH)
+    if not any(data):
+        raise MailTransportError(
+            "Mail server returned an empty FETCH for an existing UID", MailProblem.FETCH
+        )
+    return list(data)
+
+
+def _flags(header: bytes) -> frozenset[str]:
+    standard = {rb"\deleted": r"\Deleted", rb"\seen": r"\Seen", rb"\flagged": r"\Flagged"}
+    return frozenset(
+        standard.get(value.lower(), value.decode("ascii", "replace"))
+        for value in imaplib.ParseFlags(header)
+    )
 
 
 def _close_imap(client: imaplib.IMAP4) -> None:
@@ -198,14 +270,11 @@ class MailTransport:
             )
         )
 
-    def _validate(self, account: AccountSettings) -> None:
-        for host in (account.imap_host, account.smtp_host):
-            if host.casefold().rstrip(".") not in self._allowed_hosts:
-                raise MailTransportError("Mail host is not allowed by the administrator")
-        if (account.imap_security, account.imap_port) not in {("ssl", 993), ("starttls", 143)}:
-            raise MailTransportError("Unsupported encrypted IMAP port")
-        if (account.smtp_security, account.smtp_port) not in {("ssl", 465), ("starttls", 587)}:
-            raise MailTransportError("Unsupported encrypted SMTP port")
+    def _validate_host(self, host: str) -> None:
+        if host.casefold().rstrip(".") not in self._allowed_hosts:
+            raise MailTransportError(
+                "Mail host is not allowed by the administrator", MailProblem.HOST
+            )
 
     async def _run[T](self, callback: Callable[[], T]) -> T:
         await self._slots.acquire()
@@ -225,11 +294,20 @@ class MailTransport:
             return await asyncio.shield(task)
         except (MailTransportError, asyncio.CancelledError):
             raise
-        except (OSError, ValueError, imaplib.IMAP4.error, smtplib.SMTPException):
-            raise MailTransportError("Mail server connection failed") from None
+        except TimeoutError:
+            raise MailTransportError("Mail operation timed out", MailProblem.TIMEOUT) from None
+        except (ssl.SSLError, smtplib.SMTPNotSupportedError):
+            raise MailTransportError("Secure connection failed", MailProblem.TLS) from None
+        except smtplib.SMTPAuthenticationError:
+            raise MailTransportError("SMTP login rejected", MailProblem.SMTP_LOGIN) from None
+        except (OSError, ValueError, imaplib.IMAP4.error):
+            raise MailTransportError("Mail server connection failed", MailProblem.NETWORK) from None
 
     def _imap(self, account: AccountSettings, credentials: Mapping[str, str]) -> imaplib.IMAP4:
-        self._validate(account)
+        # Incoming sync must work even if the outbound port was misconfigured.
+        self._validate_host(account.imap_host)
+        if IMAP_PORTS.get(account.imap_security) != account.imap_port:
+            raise MailTransportError("Unsupported encrypted IMAP port", MailProblem.IMAP_PORT)
         if account.imap_security == "ssl":
             client: imaplib.IMAP4 = self._imap_ssl_factory(
                 account.imap_host,
@@ -251,14 +329,24 @@ class MailTransport:
         else:
             raise MailTransportError("Encrypted IMAP connection is required")
         try:
-            _ok(client.login(credentials["username"], credentials["password"]))
+            try:
+                _ok(
+                    client.login(credentials["username"], credentials["password"]),
+                    MailProblem.IMAP_LOGIN,
+                )
+            except imaplib.IMAP4.abort:
+                raise
+            except imaplib.IMAP4.error:
+                raise MailTransportError("IMAP login rejected", MailProblem.IMAP_LOGIN) from None
         except BaseException:
             _close_imap(client)
             raise
         return client
 
     def _smtp(self, account: AccountSettings, credentials: Mapping[str, str]) -> smtplib.SMTP:
-        self._validate(account)
+        self._validate_host(account.smtp_host)
+        if SMTP_PORTS.get(account.smtp_security) != account.smtp_port:
+            raise MailTransportError("Unsupported encrypted SMTP port", MailProblem.SMTP_PORT)
         if account.smtp_security == "ssl":
             client: smtplib.SMTP = self._smtp_ssl_factory(
                 account.smtp_host,
@@ -302,7 +390,7 @@ class MailTransport:
         def list_sync() -> tuple[RemoteFolder, ...]:
             client = self._imap(account, credentials)
             try:
-                lines = _ok(client.list())
+                lines = _ok(client.list(), MailProblem.FOLDERS)
                 folders = [parse_folder_line(line) for line in lines if isinstance(line, bytes)]
                 return tuple(folder for folder in folders if folder is not None)
             finally:
@@ -320,18 +408,22 @@ class MailTransport:
         last_uid: int,
         sync_days: int,
         known_uids: tuple[int, ...] = (),
+        flags_offset: int = 0,
+        deferred_uids: frozenset[int] = frozenset(),
     ) -> FolderSnapshot:
         def sync() -> FolderSnapshot:
             started = time.monotonic()
             client = self._imap(account, credentials)
             try:
-                _ok(client.select(_quoted(path), readonly=True))
+                _ok(client.select(_quoted(path), readonly=True), MailProblem.SELECT)
                 current_validity = _uidvalidity(client)
-                cursor = last_uid if current_validity == uidvalidity else 0
-                existing = frozenset(_search(client, "ALL"))
+                same_folder = current_validity == uidvalidity
+                cursor = last_uid if same_folder else 0
+                cached = known_uids if same_folder else ()
+                pending = deferred_uids if same_folder else frozenset()
+                visible = set(_search(client, "ALL"))
                 if cursor:
-                    found = _search(client, "UID", f"{cursor + 1}:*")
-                    candidates = sorted(uid for uid in found if uid > cursor)
+                    incoming = {uid for uid in visible if uid > cursor}
                 else:
                     date = datetime.now(UTC) - timedelta(days=sync_days)
                     month = (
@@ -349,29 +441,43 @@ class MailTransport:
                         "Dec",
                     )[date.month - 1]
                     since = f"{date.day:02d}-{month}-{date.year}"
-                    candidates = sorted(_search(client, "SINCE", since))
+                    incoming = visible.intersection(_search(client, "SINCE", since))
+                deleted = visible.intersection(_search(client, "DELETED"))
+                visible.difference_update(deleted)
+                # A removed \Deleted flag can reveal an old UID below our cursor.
+                # Only revisit previously cached messages or ones in the import window.
+                restored = pending.intersection(visible).difference(cached)
+                candidates = sorted(incoming.difference(deleted) | restored)
                 selected = candidates[:PAGE_SIZE]
                 flags: dict[int, frozenset[str]] = {}
                 # Fetch metadata for a bounded rotating portion of already cached
                 # messages; BODY.PEEK never marks a letter read as a sync side effect.
-                known = [uid for uid in known_uids if uid in existing and uid not in selected]
+                known = [
+                    uid
+                    for uid in cached[flags_offset : flags_offset + 100]
+                    if uid in visible and uid not in selected
+                ]
                 if known:
-                    data = _ok(client.uid("FETCH", ",".join(map(str, known)), "(UID FLAGS)"))
+                    data = _fetch_visible(client, known, "(UID FLAGS)", visible, deleted)
                     for item in data:
                         header = item[0] if isinstance(item, tuple) else item
                         if isinstance(header, bytes) and (
                             match := re.search(rb"UID (\d+)", header)
                         ):
-                            flags[int(match.group(1))] = frozenset(
-                                value.decode("ascii", "replace")
-                                for value in imaplib.ParseFlags(header)
-                            )
+                            uid = int(match.group(1))
+                            flags[uid] = _flags(header)
+                            if r"\Deleted" in flags[uid]:
+                                visible.discard(uid)
+                                deleted.add(uid)
                 messages: list[RemoteMessage] = []
                 processed: list[int] = []
                 for uid in selected:
                     if time.monotonic() - started >= 15.0:
                         break
-                    size_data = _ok(client.uid("FETCH", str(uid), "(RFC822.SIZE)"))
+                    size_data = _fetch_visible(client, [uid], "(RFC822.SIZE)", visible, deleted)
+                    if uid not in visible:
+                        processed.append(uid)
+                        continue
                     size_header = b" ".join(item for item in size_data if isinstance(item, bytes))
                     match = re.search(rb"RFC822.SIZE (\d+)", size_header)
                     truncated = match is not None and int(match.group(1)) > MAX_MESSAGE_BYTES
@@ -381,25 +487,36 @@ class MailTransport:
                         if truncated
                         else "(UID FLAGS BODY.PEEK[])"
                     )
-                    data = _ok(client.uid("FETCH", str(uid), fields))
+                    data = _fetch_visible(client, [uid], fields, visible, deleted)
                     for item in data:
                         if isinstance(item, tuple) and isinstance(item[1], bytes):
                             header, raw = item
-                            if len(raw) <= MAX_MESSAGE_BYTES:
-                                message_flags = frozenset(
-                                    value.decode("ascii", "replace")
-                                    for value in imaplib.ParseFlags(header)
-                                )
+                            message_flags = _flags(header)
+                            if r"\Deleted" in message_flags:
+                                visible.discard(uid)
+                                deleted.add(uid)
+                            elif len(raw) <= MAX_MESSAGE_BYTES:
                                 messages.append(RemoteMessage(uid, raw, message_flags, truncated))
+                            else:
+                                raise MailTransportError("Oversized FETCH", MailProblem.FETCH)
                             break
                     processed.append(uid)
+                # Drop expunged UIDs. Keep undeleted messages beyond this page on
+                # the retry list until we have actually read their bodies.
+                deferred = deleted.intersection(cached)
+                deferred.update(deleted.intersection(incoming))
+                deferred.update(deleted.intersection(pending))
+                deferred.update(restored.intersection(visible).difference(processed))
+                has_more = len(candidates) > len(processed)
+                next_uid = max(cursor, max(processed if has_more else incoming, default=0))
                 return FolderSnapshot(
                     current_validity,
-                    max(processed, default=cursor),
-                    len(candidates) > len(processed),
+                    next_uid,
+                    has_more,
                     tuple(messages),
-                    existing,
+                    frozenset(visible),
                     flags,
+                    frozenset(deferred),
                 )
             finally:
                 _close_imap(client)
@@ -464,7 +581,7 @@ class MailTransport:
         def append() -> None:
             client = self._imap(account, credentials)
             try:
-                _ok(client.select(_quoted(path), readonly=True))
+                _ok(client.select(_quoted(path), readonly=True), MailProblem.SELECT)
                 if not _search(client, "HEADER", "Message-ID", _quoted(message_id)):
                     _ok(client.append(_quoted(path), r"(\Seen)", None, raw))
             finally:

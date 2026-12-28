@@ -1,22 +1,23 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { ArrowLeft, CheckCheck, ChevronDown, Mail, MailOpen, Plus, RefreshCw, Settings, ShieldCheck, X } from "lucide-react";
-import { useDeferredValue, useLayoutEffect, useRef, useState } from "react";
+import { ArrowDownUp, ArrowLeft, CheckCheck, ChevronDown, Mail, MailOpen, Plus, RefreshCw, Settings, ShieldCheck, X } from "lucide-react";
+import { useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
 import { Button } from "../components/Button";
 import { demoDraft, demoMailAccount, demoMailFolders, demoMailMessages } from "../features/mail/demo";
 import { composeFromMessage, downloadMailAttachment, mailError, messageDate } from "../features/mail/helpers";
 import { MailFolders, MailList, type MailFilter } from "../features/mail/MailList";
+import { MailPreferences } from "../features/mail/MailPreferences";
 import { MailReader } from "../features/mail/MailReader";
 import "../features/mail/mail.css";
 import { MailAccountEditor, MailComposer, MailLinkDialog } from "../features/mail/MailDialogs";
 import { api, ApiError, remoteEnabled } from "../lib/api";
 import type { CursorPage } from "../types/api";
-import type { MailAccount, MailAccountInput, MailAttachment, MailCompose, MailFolder, MailMessage } from "../types/mail";
+import type { MailAccount, MailAccountInput, MailAccountPreferences, MailAttachment, MailCompose, MailFolder, MailMessage } from "../types/mail";
 
 const blankCompose: MailCompose = { subject: "", to_addresses: [], cc_addresses: [], bcc_addresses: [], body_text: "" };
-type ComposerState = { initial: MailCompose; draft?: MailMessage; forward?: boolean; forwardedAttachments?: MailAttachment[] };
+type ComposerState = { account: MailAccount; initial: MailCompose; draft?: MailMessage; forward?: boolean; forwardedAttachments?: MailAttachment[] };
 
 export default function MailPage() {
   const queryClient = useQueryClient();
@@ -37,15 +38,23 @@ export default function MailPage() {
     return () => { activeEntry.current = null; };
   }, [location.key]);
   const [accountEditor, setAccountEditor] = useState<"new" | "edit" | null>(null);
+  const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [composer, setComposer] = useState<ComposerState | null>(null);
   const [linking, setLinking] = useState(false);
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
-  const accountsQuery = useQuery({ queryKey: ["mail", "accounts"], queryFn: () => api.get<{ items: MailAccount[] }>("/mail/accounts"), enabled: remoteEnabled, refetchInterval: 30_000 });
+  const accountsQuery = useQuery({ queryKey: ["mail", "accounts"], queryFn: ({ signal }) => api.get<{ items: MailAccount[] }>("/mail/accounts", { signal }), enabled: remoteEnabled, refetchInterval: 30_000 });
   const accounts = remoteEnabled ? accountsQuery.data?.items ?? [] : demoAccounts;
-  const account = accounts.find((item) => item.id === accountSelection) ?? accounts[0];
+  const account = accounts.find((item) => item.id === accountSelection)
+    ?? accounts.find((item) => item.is_default && item.status !== "disabled")
+    ?? accounts.find((item) => item.status !== "disabled")
+    ?? accounts[0];
   const accountId = account?.id;
+  // A new default applies on the next visit, not while reading or composing.
+  useEffect(() => {
+    if (!accountSelection && accountId) setAccountSelection(accountId);
+  }, [accountSelection, accountId]);
   const selectedId: string | undefined = accountId && reader?.accountId === accountId ? reader.id : undefined;
   const foldersQuery = useQuery({ queryKey: ["mail", "folders", accountId], queryFn: () => api.get<{ items: MailFolder[] }>(`/mail/accounts/${accountId}/folders`), enabled: remoteEnabled && !!accountId, refetchInterval: 15_000 });
   const folders = remoteEnabled ? foldersQuery.data?.items ?? [] : demoMailFolders.map((folder) => ({ ...folder, account_id: accountId ?? "demo-mail", unread_count: demoMessages.filter((item) => item.folder_id === folder.id && !item.is_read).length, total_count: demoMessages.filter((item) => item.folder_id === folder.id).length }));
@@ -72,7 +81,20 @@ export default function MailPage() {
         .toLocaleLowerCase("ru").includes(deferredSearch.toLocaleLowerCase("ru")));
   const detailQuery = useQuery({ queryKey: ["mail", "message", selectedId], queryFn: () => api.get<MailMessage>(`/mail/messages/${selectedId}`), enabled: remoteEnabled && !!selectedId, refetchInterval: 15_000 });
   const detail = remoteEnabled ? detailQuery.data : demoMessages.find((item) => item.id === selectedId);
-  const selected = detail?.account_id === accountId ? detail : undefined;
+  // A failed background refetch retains the old body. Only a confirmed 404
+  // means the message is gone. A filter or a temporary outage need not close it.
+  const missing = detailQuery.error instanceof ApiError && detailQuery.error.status === 404;
+  const selected = !missing && detail?.account_id === accountId ? detail : undefined;
+  useEffect(() => {
+    if (!missing || !selectedId || activeEntry.current !== location.key) return;
+    activeEntry.current = null;
+    setLinking(false);
+    setNotice("Письмо удалено или перемещено.");
+    void navigate(-1);
+    queryClient.removeQueries({ queryKey: ["mail", "message", selectedId], exact: true });
+    void queryClient.invalidateQueries({ queryKey: ["mail", "messages", accountId] });
+    void queryClient.invalidateQueries({ queryKey: ["mail", "folders", accountId] });
+  }, [missing, selectedId, location.key, accountId, navigate, queryClient]);
   const threadQuery = useInfiniteQuery({
     queryKey: ["mail", "thread", accountId, selected?.thread_key],
     queryFn: ({ pageParam, signal }) => {
@@ -138,18 +160,39 @@ export default function MailPage() {
   }
   async function saveAccount(input: MailAccountInput) {
     if (!remoteEnabled) {
-      const result = { ...demoMailAccount, ...input, id: accountEditor === "edit" ? account!.id : crypto.randomUUID(), has_credentials: false, version: (account?.version ?? 0) + 1 };
+      const result = { ...demoMailAccount, ...input, id: accountEditor === "edit" ? account!.id : crypto.randomUUID(), is_default: accountEditor === "edit" ? account!.is_default : !accounts.length, has_credentials: false, version: (account?.version ?? 0) + 1 };
       const { password: _password, ...safe } = result; void _password;
-      setDemoAccounts((current) => [safe, ...current.filter((item) => item.id !== safe.id)]); if (accountEditor === "new") changeAccount(safe.id);
+      setDemoAccounts((current) => accountEditor === "edit"
+        ? current.map((item) => item.id === safe.id ? safe : item)
+        : [...current, safe]);
+      if (accountEditor === "new") changeAccount(safe.id);
     } else if (accountEditor === "edit" && account) {
-      await api.patch(`/mail/accounts/${account.id}`, { expected_version: account.version, display_name: input.display_name, sync_days: input.sync_days, ...(input.password ? { password: input.password } : {}), ...(account.status === "disabled" ? { status: "active" } : {}) });
+      await api.patch(`/mail/accounts/${account.id}`, {
+        expected_version: account.version, display_name: input.display_name, sync_days: input.sync_days,
+        imap_port: input.imap_port, imap_security: input.imap_security,
+        smtp_port: input.smtp_port, smtp_security: input.smtp_security,
+        ...(input.password ? { password: input.password } : {}),
+        ...(account.status === "disabled" ? { status: "active" } : {}),
+      });
     } else {
       const created = await api.post<MailAccount>("/mail/accounts", input); changeAccount(created.id);
     }
-    await refresh(); setAccountEditor(null); setNotice(remoteEnabled ? "Ящик сохранён. Проверьте подключение и запустите синхронизацию." : "Демонстрационный ящик сохранён. Соединение с сервером не выполнялось.");
+    await refresh(); setAccountEditor(null); setError(""); setNotice(remoteEnabled ? "Ящик сохранён. Проверьте подключение и запустите синхронизацию." : "Демонстрационный ящик сохранён. Соединение с сервером не выполнялось.");
+  }
+  async function savePreferences(preferences: MailAccountPreferences) {
+    if (remoteEnabled) {
+      const result = await api.put<{ items: MailAccount[] }>("/mail/accounts/preferences", preferences);
+      await queryClient.cancelQueries({ queryKey: ["mail", "accounts"] });
+      queryClient.setQueryData(["mail", "accounts"], result);
+    } else {
+      setDemoAccounts(preferences.account_ids.map((id) => ({
+        ...accounts.find((item) => item.id === id)!, is_default: id === preferences.default_account_id,
+      })));
+    }
+    setNotice(remoteEnabled ? "Настройки ящиков сохранены." : "Настройки изменены до выхода из почты.");
   }
   async function saveCompose(compose: MailCompose, files: File[], send: boolean, draft: MailMessage | undefined, progress: (message: MailMessage, remainingFiles: File[]) => void): Promise<MailMessage> {
-    if (!account) throw new Error("No account");
+    if (!account || account.id !== composer?.account.id || account.status === "disabled") throw new ApiError("Mailbox unavailable", 404);
     let current: MailMessage;
     if (!remoteEnabled) {
       const forwarded = !draft && compose.forward_message_id ? demoMessages.find((item) => item.id === compose.forward_message_id)?.attachments ?? [] : [];
@@ -191,13 +234,21 @@ export default function MailPage() {
 
   async function checkAccount() {
     if (!remoteEnabled) { setNotice("В деморежиме проверка соединения недоступна."); return; }
-    const result = await api.post<{ healthy: boolean }>(`/mail/accounts/${accountId}/check`, {});
-    setNotice(result.healthy ? "IMAP и SMTP доступны." : "Не удалось подключиться. Проверьте пароль и настройки серверов.");
+    const result = await api.post<{ healthy: boolean; detail?: string }>(`/mail/accounts/${accountId}/check`, {});
+    if (result.healthy) setNotice("IMAP и SMTP доступны.");
+    else setError(result.detail || "Не удалось подключиться. Проверьте пароль и настройки серверов.");
     await refresh();
   }
   async function syncAccount() {
     if (remoteEnabled) {
-      await api.post(`/mail/accounts/${accountId}/sync`, {});
+      try {
+        await api.post(`/mail/accounts/${accountId}/sync`, {});
+      } catch (cause) {
+        if (!(cause instanceof ApiError && cause.status === 429)) throw cause;
+        setNotice("Синхронизация уже запрошена. Повторите через 5 секунд.");
+        await refresh();
+        return;
+      }
       setNotice("Синхронизация поставлена в очередь. Письма появятся автоматически.");
     } else setNotice("В деморежиме синхронизация не выполняется.");
     await refresh();
@@ -234,12 +285,13 @@ export default function MailPage() {
               <DropdownMenu.Label className="user-menu__identity"><strong>Личный ящик</strong><small>Доступен только вам</small></DropdownMenu.Label>
               <DropdownMenu.Separator />
               <DropdownMenu.Item onSelect={() => setAccountEditor("edit")}><Settings size={16} />Настройки моего ящика</DropdownMenu.Item>
+              <DropdownMenu.Item onSelect={() => setPreferencesOpen(true)}><ArrowDownUp size={16} />Порядок и основной ящик</DropdownMenu.Item>
               <DropdownMenu.Item disabled={pending} onSelect={() => void run(checkAccount)}><CheckCheck size={16} />Проверить подключение</DropdownMenu.Item>
               <DropdownMenu.Item onSelect={() => setAccountEditor("new")}><Plus size={16} />Добавить почтовый ящик</DropdownMenu.Item>
             </DropdownMenu.Content>
           </DropdownMenu.Portal>
         </DropdownMenu.Root>
-        <Button variant="primary" aria-label="Написать письмо" title="Написать письмо" onClick={() => setComposer({ initial: { ...blankCompose } })}>
+        <Button variant="primary" aria-label="Написать письмо" title="Написать письмо" disabled={account.status === "disabled"} onClick={() => setComposer({ account, initial: { ...blankCompose } })}>
           <Plus size={19} /><span>Написать письмо</span>
         </Button>
       </>}
@@ -255,7 +307,8 @@ export default function MailPage() {
       <small><ShieldCheck size={15} />Ваш ящик доступен только вам</small>
     </div> : <>
       {account.status === "disabled" ? <div className="mail-alert">Ящик отключён. Пароль удалён, синхронизация остановлена.<Button compact onClick={() => setAccountEditor("edit")}>Подключить повторно</Button></div>
-        : (account.last_error || account.status === "degraded") && <p className="mail-alert">Синхронизация временно недоступна. Проверьте соединение и настройки ящика.</p>}
+        : account.last_error !== error && (account.last_error || account.status === "degraded") &&
+          <p role="alert" className="mail-alert">{account.last_error || "Синхронизация временно недоступна. Проверьте соединение и настройки ящика."}</p>}
       <div className="mail-workspace">
         <MailFolders {...folderProps} account={account} />
         <MailList {...folderProps} account={account} filter={filter} onFilter={(value) => { setFilter(value); closeMessage(); }}
@@ -287,7 +340,7 @@ export default function MailPage() {
               else setNotice("Демонстрационное вложение. Файл не загружен на сервер.");
             })}
             onCompose={(mode) => setComposer({
-              initial: composeFromMessage(selected, account, mode),
+              account, initial: composeFromMessage(selected, account, mode),
               draft: mode === "edit" ? selected : undefined,
               forward: mode === "forward", forwardedAttachments: mode === "forward" ? selected.attachments : undefined,
             })}>
@@ -305,7 +358,9 @@ export default function MailPage() {
       </div>
     </>}
     {accountEditor ? <MailAccountEditor key={`${accountEditor}-${account?.id ?? "new"}`} account={accountEditor === "edit" ? account : undefined} onClose={() => setAccountEditor(null)} onSaved={saveAccount} onConflict={refresh} onDisconnect={accountEditor === "edit" && account ? async () => { if (remoteEnabled) await api.delete(`/mail/accounts/${account.id}?expected_version=${account.version}`); else setDemoAccounts((current) => current.filter((item) => item.id !== account.id)); changeAccount(""); setAccountEditor(null); await refresh(); setNotice("Ящик отключён. Копии писем в сделках сохранены."); } : undefined} /> : null}
-    {composer && account ? <MailComposer account={account} {...composer} onClose={() => setComposer(null)} onSave={saveCompose} onRemoveAttachment={async (message, attachment) => { if (remoteEnabled) { await api.delete(`/mail/attachments/${attachment.id}?expected_version=${message.version}`); const fresh = await api.get<MailMessage>(`/mail/messages/${message.id}`); storeMessage(fresh); await refresh(); return fresh; } const fresh = { ...message, attachments: message.attachments.filter((item) => item.id !== attachment.id), version: message.version + 1 }; storeMessage(fresh); return fresh; }} onConflict={async (id) => { const message = await api.get<MailMessage>(`/mail/messages/${id}`); storeMessage(message); await refresh(); return message; }} /> : null}
+    {preferencesOpen && <MailPreferences accounts={accounts} onClose={() => setPreferencesOpen(false)}
+      onSave={savePreferences} onReload={async () => (await accountsQuery.refetch({ throwOnError: true })).data!.items} />}
+    {composer ? <MailComposer {...composer} onClose={() => setComposer(null)} onSave={saveCompose} onRemoveAttachment={async (message, attachment) => { if (remoteEnabled) { await api.delete(`/mail/attachments/${attachment.id}?expected_version=${message.version}`); const fresh = await api.get<MailMessage>(`/mail/messages/${message.id}`); storeMessage(fresh); await refresh(); return fresh; } const fresh = { ...message, attachments: message.attachments.filter((item) => item.id !== attachment.id), version: message.version + 1 }; storeMessage(fresh); return fresh; }} onConflict={async (id) => { const message = await api.get<MailMessage>(`/mail/messages/${id}`); storeMessage(message); await refresh(); return message; }} /> : null}
     {linking && selected ? <MailLinkDialog message={selected} onClose={() => setLinking(false)} onLink={async (dealId) => { if (remoteEnabled) await api.post(`/mail/messages/${selected.id}/link`, { deal_id: dealId }); else storeMessage({ ...selected, linked_deal_ids: [...new Set([...selected.linked_deal_ids, dealId])] }); await refresh(); setLinking(false); setNotice("Копия письма прикреплена к сделке."); }} /> : null}
   </section>;
 }

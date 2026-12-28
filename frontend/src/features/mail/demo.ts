@@ -4,7 +4,7 @@ const stamp = "2026-10-20T08:00:00Z";
 export const demoMailAccount: MailAccount = {
   id: "demo-mail", email: "employee@example.com", display_name: "Рабочая почта", username: "employee@example.com",
   imap_host: "imap.example.com", imap_port: 993, imap_security: "ssl", smtp_host: "smtp.example.com", smtp_port: 587, smtp_security: "starttls",
-  status: "active", sync_days: 30, last_synced_at: stamp, last_error: null, has_credentials: false, version: 1, created_at: stamp, updated_at: stamp,
+  status: "active", sync_days: 30, last_synced_at: stamp, last_error: null, has_credentials: false, is_default: true, version: 1, created_at: stamp, updated_at: stamp,
 };
 
 export function demoDraft(account: MailAccount, compose: MailCompose, id: string = crypto.randomUUID()): MailMessage {

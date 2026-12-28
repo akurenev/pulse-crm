@@ -4,6 +4,7 @@ import io
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -20,6 +21,7 @@ from app.models import (
     BackgroundJob,
     Contact,
     Deal,
+    JobStatus,
     Membership,
     NoteAttachment,
     RealtimeEvent,
@@ -222,6 +224,12 @@ async def test_all_roles_and_workspaces_cannot_read_or_mutate_another_private_ma
     attachment_id = uploaded.json()["id"]
     peer = await peer_session(owner_auth, role, other_workspace=other_workspace)
     assert (await client.get("/api/v1/mail/accounts", headers=peer)).json() == {"items": []}
+    attempted = await client.put(
+        "/api/v1/mail/accounts/preferences",
+        headers=peer,
+        json={"account_ids": [created["id"]], "default_account_id": created["id"]},
+    )
+    assert attempted.status_code == 409 and created["id"] not in attempted.text
     operations: list[tuple[str, str, dict[str, Any]]] = [
         ("GET", f"/accounts/{created['id']}/folders", {}),
         ("GET", f"/accounts/{created['id']}/messages", {}),
@@ -252,6 +260,137 @@ async def test_all_roles_and_workspaces_cannot_read_or_mutate_another_private_ma
     for method, path, kwargs in operations:
         response = await client.request(method, "/api/v1/mail" + path, headers=peer, **kwargs)
         assert response.status_code == 404, (role, path, response.text)
+
+
+async def test_mailbox_order_is_independent_of_default_and_account_version(
+    client: httpx.AsyncClient, owner_auth: dict[str, object], mail_storage: MailS3
+) -> None:
+    del mail_storage
+    first = await account(client, owner_auth)
+    second = await account(client, owner_auth, email="second@example.com")
+    assert first["is_default"] and not second["is_default"]
+    url = "/api/v1/mail/accounts"
+    layout = {"account_ids": [second["id"], first["id"]], "default_account_id": first["id"]}
+    denied = await client.put(url + "/preferences", json=layout)
+    assert denied.status_code == 403
+    for default in (first, second, first):
+        layout["default_account_id"] = default["id"]
+        saved = await client.put(url + "/preferences", json=layout, headers=headers(owner_auth))
+        assert saved.status_code == 200
+        assert "credentials_key" not in saved.text and "password" not in saved.text
+        for items in (saved.json()["items"], (await client.get(url)).json()["items"]):
+            assert [item["id"] for item in items] == layout["account_ids"]
+            assert [item["id"] for item in items if item["is_default"]] == [default["id"]]
+            assert [item["version"] for item in items] == [second["version"], first["version"]]
+    third = await account(client, owner_auth, email="third@example.com")
+    assert not third["is_default"]
+    items = (await client.get(url)).json()["items"]
+    assert [item["id"] for item in items] == [second["id"], first["id"], third["id"]]
+    stale = await client.put(url + "/preferences", json=layout, headers=headers(owner_auth))
+    assert stale.status_code == 409
+    assert (await client.get(url)).json()["items"] == items
+    removed = await client.delete(
+        f"{url}/{first['id']}?expected_version={first['version']}", headers=headers(owner_auth)
+    )
+    assert removed.status_code == 204
+    items = (await client.get(url)).json()["items"]
+    assert [(item["id"], item["is_default"]) for item in items] == [
+        (second["id"], True),
+        (third["id"], False),
+    ]
+    await account(client, owner_auth)
+    items = (await client.get(url)).json()["items"]
+    assert [item["id"] for item in items if item["is_default"]] == [second["id"]]
+
+
+async def test_mail_preferences_reject_invalid_or_disabled_default(
+    client: httpx.AsyncClient, owner_auth: dict[str, object], mail_storage: MailS3
+) -> None:
+    del mail_storage
+    first = await account(client, owner_auth)
+    second = await account(client, owner_auth, email="second@example.com")
+    url = "/api/v1/mail/accounts"
+    ids = [first["id"], second["id"]]
+
+    async def save(order: list[str], default: str | None) -> httpx.Response:
+        return await client.put(
+            url + "/preferences",
+            json={"account_ids": order, "default_account_id": default},
+            headers=headers(owner_auth),
+        )
+
+    assert (await save(ids + ids, first["id"])).status_code == 422
+    assert (await save(ids, str(uuid.uuid4()))).status_code == 422
+    assert (await save(ids, None)).status_code == 422
+    assert (await save(ids, first["id"])).status_code == 200
+    for mailbox in (first, second):
+        response = await client.patch(
+            f"{url}/{mailbox['id']}",
+            headers=headers(owner_auth),
+            json={"expected_version": mailbox["version"], "status": "disabled"},
+        )
+        assert response.status_code == 200 and not response.json()["is_default"]
+        assert (await save(ids, mailbox["id"])).status_code == 409
+        current = (await client.get(url)).json()["items"]
+        assert [item["is_default"] for item in current] == [False, mailbox == first]
+    disabled = await save(ids[::-1], None)
+    assert disabled.status_code == 200
+    assert [item["id"] for item in disabled.json()["items"]] == ids[::-1]
+
+
+async def test_manual_mail_sync_works_after_completed_auto_job_and_limits_fast_clicks(
+    client: httpx.AsyncClient, owner_auth: dict[str, object], mail_storage: MailS3
+) -> None:
+    del mail_storage
+    first = await account(client, owner_auth)
+    second = await account(client, owner_auth, email="second@example.com")
+    now = datetime.now(UTC)
+    async with SessionLocal() as db, db.begin():
+        row = await db.get(MailAccount, uuid.UUID(first["id"]))
+        assert row is not None
+        db.add(
+            BackgroundJob(
+                job_type="mail.sync",
+                workspace_id=row.workspace_id,
+                payload={"account_id": first["id"]},
+                dedupe_key=f"mail-sync:{first['id']}:{now:%Y%m%d%H%M}",
+                status=JobStatus.succeeded,
+            )
+        )
+
+    async def sync(mailbox: dict[str, Any]) -> httpx.Response:
+        return await client.post(
+            f"/api/v1/mail/accounts/{mailbox['id']}/sync", headers=headers(owner_auth)
+        )
+
+    result = await sync(first)
+    assert result.status_code == 202 and result.json() == {"queued": True}
+    again = await sync(first)
+    assert again.status_code == 429 and int(again.headers["Retry-After"]) > 0
+    assert (await sync(second)).status_code == 202
+    async with SessionLocal() as db:
+        pending = list(
+            await db.scalars(
+                sa.select(BackgroundJob).where(
+                    BackgroundJob.job_type == "mail.sync",
+                    BackgroundJob.status == JobStatus.queued,
+                    BackgroundJob.dedupe_key.like("mail-manual-sync:%"),
+                )
+            )
+        )
+        assert len(pending) == 2
+        assert {job.payload["account_id"] for job in pending} == {first["id"], second["id"]}
+        assert all(job.payload["manual"] is True for job in pending)
+    with patch("app.mail.api.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime.now(UTC) + timedelta(seconds=6)
+        assert (await sync(first)).status_code == 202
+    async with SessionLocal() as db:
+        repeats = await db.scalar(
+            sa.select(sa.func.count())
+            .select_from(BackgroundJob)
+            .where(BackgroundJob.dedupe_key.like(f"mail-manual-sync:{first['id']}:%"))
+        )
+        assert repeats == 2
 
 
 @pytest.mark.asyncio
@@ -710,3 +849,45 @@ async def test_owned_thread_filter_keeps_original_and_replies_in_the_same_chain(
         params={"thread_key": "x" * 999},
     )
     assert too_long.status_code == 422
+
+
+async def test_validate_port_pairs_and_change_without_password(
+    client: httpx.AsyncClient, owner_auth: dict[str, object], mail_storage: MailS3
+) -> None:
+    url = "/api/v1/mail/accounts"
+    for invalid in ({"smtp_security": "ssl"}, {"imap_security": "starttls"}, {"smtp_port": 25}):
+        rejected = await client.post(
+            url, headers=headers(owner_auth), json=account_input(**invalid)
+        )
+        assert rejected.status_code == 422 and "test-mail-password" not in rejected.text
+    first = await account(client, owner_auth)
+    path = url + "/" + first["id"]
+    rejected = await client.patch(
+        path,
+        headers=headers(owner_auth),
+        json={"expected_version": first["version"], "smtp_port": 465},
+    )
+    assert rejected.status_code == 422
+    change = await client.patch(
+        path,
+        headers=headers(owner_auth),
+        json={
+            "expected_version": first["version"],
+            "smtp_port": 465,
+            "smtp_security": "ssl",
+            "imap_port": 143,
+            "imap_security": "starttls",
+            "smtp_host": "other.example.com",
+        },
+    )
+    assert change.status_code == 200
+    row = change.json()
+    assert row["smtp_host"] == "smtp.example.com" and row["has_credentials"]
+    assert (row["smtp_port"], row["smtp_security"], row["imap_port"], row["imap_security"]) == (
+        465,
+        "ssl",
+        143,
+        "starttls",
+    )
+    checked = await client.post(path + "/check", headers=headers(owner_auth))
+    assert checked.json()["healthy"]

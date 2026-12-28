@@ -16,7 +16,7 @@ from app.integrations.web_push import (
     PERSONAL_MAIL_PUSH_SUBJECT,
     register_subscription,
 )
-from app.mail.models import MailAccount, MailFolder, MailMessage
+from app.mail.models import MailAccount, MailAttachment, MailFolder, MailMessage
 from app.mail.transport import (
     FolderSnapshot,
     MailDeliveryUncertain,
@@ -248,6 +248,118 @@ async def test_folder_sync_reconciles_external_flags_and_deletions() -> None:
         assert (
             updated_folder and updated_folder.total_count == 1 and updated_folder.unread_count == 0
         )
+
+
+async def test_external_bulk_delete_reconciles_counts_and_keeps_pending_edits() -> None:
+    account, folder, first = await seed(status="received")
+    async with SessionLocal() as db, db.begin():
+        cached = await db.get(MailMessage, first.id)
+        assert cached
+        cached.imap_uid = cached.imap_uidvalidity = 1
+        db.add(
+            MailAttachment(
+                workspace_id=account.workspace_id,
+                message_id=first.id,
+                object_key="example/removed.txt",
+                original_filename="example.txt",
+                content_type="text/plain",
+                size_bytes=1,
+                sha256="a" * 64,
+            )
+        )
+        await db.execute(
+            sa.insert(MailMessage),
+            [
+                {
+                    "workspace_id": account.workspace_id,
+                    "account_id": account.id,
+                    "folder_id": folder.id,
+                    "from_address": "sender@example.com",
+                    "direction": "inbound",
+                    "status": "received",
+                    "imap_uid": uid,
+                    "imap_uidvalidity": 1,
+                    "metadata_json": {
+                        "pending_action": {
+                            "source_folder_id": str(folder.id),
+                            "uidvalidity": 1,
+                        }
+                    }
+                    if uid == 502
+                    else {},
+                }
+                for uid in range(2, 504)
+            ],
+        )
+    transport = FakeMailTransport()
+    transport.snapshot = FolderSnapshot(1, 503, False, (), frozenset({503}), {})
+    await runtime(transport).sync(
+        job(JOB_MAIL_SYNC, account, account_id=str(account.id), folder_id=str(folder.id))
+    )
+    async with SessionLocal() as db:
+        assert set(await db.scalars(sa.select(MailMessage.imap_uid))) == {502, 503}
+        assert await db.scalar(sa.select(MailAttachment.id)) is None
+        updated = await db.get(MailFolder, folder.id)
+        assert updated and updated.total_count == updated.unread_count == 2
+
+
+async def test_deferred_uids_survive_paging_and_do_not_send_new_mail_notifications(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    account, folder, first = await seed(status="received")
+    async with SessionLocal() as db, db.begin():
+        cached = await db.get(MailMessage, first.id)
+        current = await db.get(MailFolder, folder.id)
+        assert cached and current
+        cached.imap_uid = cached.imap_uidvalidity = 1
+        current.last_uid = 25
+        current.sync_state = {"other": True}
+
+    async def push(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Restoring a deleted message must not trigger new mail")
+
+    monkeypatch.setattr("app.mail.worker.enqueue_personal_mail_push_delivery", push)
+
+    class RestoreTransport(FakeMailTransport):
+        async def sync_folder(self, *args: Any, **kwargs: Any) -> FolderSnapshot:
+            assert kwargs["deferred_uids"] == previous
+            assert kwargs["last_uid"] == 25
+            return self.snapshot
+
+    transport = RestoreTransport()
+    worker = runtime(transport)
+    previous: frozenset[int] = frozenset()
+    for start, end in ((1, 1), (1, 11), (11, 21), (21, 27)):
+        pending = frozenset(range(end, 27))
+        transport.snapshot = FolderSnapshot(
+            uidvalidity=1,
+            last_uid=26 if not pending else 25,
+            has_more=end in {11, 21},
+            messages=tuple(
+                RemoteMessage(uid, b"From: sender@example.com\r\n\r\nRestored", frozenset())
+                for uid in range(start, end)
+            ),
+            existing_uids=frozenset(range(1, end)),
+            flags={},
+            deferred_uids=pending,
+        )
+        await worker.sync(
+            job(JOB_MAIL_SYNC, account, account_id=str(account.id), folder_id=str(folder.id))
+        )
+        async with SessionLocal() as db:
+            refreshed = await db.get(MailFolder, folder.id)
+            assert refreshed and refreshed.total_count == end - 1
+            assert refreshed.sync_state["other"]
+            assert refreshed.sync_state["deferred_uids"] == sorted(pending)
+            assert await db.get(MailMessage, first.id) is None
+        previous = pending
+    async with SessionLocal() as db:
+        pages = await db.scalar(
+            sa.select(sa.func.count())
+            .select_from(BackgroundJob)
+            .where(BackgroundJob.job_type == JOB_MAIL_SYNC)
+        )
+        assert pages == 2
 
 
 async def test_new_personal_inbox_letter_queues_private_web_push() -> None:
@@ -795,3 +907,30 @@ async def test_stale_remote_identity_cancels_action_and_queues_sync() -> None:
             sa.select(BackgroundJob).where(BackgroundJob.job_type == JOB_MAIL_SYNC)
         )
         assert sync_job and sync_job.payload["folder_id"] == str(source.id)
+
+
+async def test_failed_folder_error_survives_discovery_until_its_own_recovery() -> None:
+    from app.mail.diagnostics import MailProblem
+
+    class FailingFolder(FakeMailTransport):
+        async def sync_folder(self, *args: Any, **kwargs: Any) -> FolderSnapshot:
+            raise MailTransportError("private server text", MailProblem.FETCH)
+
+    account, inbox, _ = await seed(status="received")
+    scan = job(JOB_MAIL_SYNC, account, account_id=str(account.id), folder_id=str(inbox.id))
+    with pytest.raises(MailTransportError, match="folder/FETCH") as failure:
+        await runtime(FailingFolder()).sync(scan)
+    assert "private" not in str(failure.value)
+    normal = runtime(FakeMailTransport())
+    await normal.sync(job(JOB_MAIL_SYNC, account, account_id=str(account.id)))
+    async with SessionLocal() as db:
+        current = await db.get(MailAccount, account.id)
+        assert (
+            current
+            and current.status == "degraded"
+            and current.last_error == MailProblem.FETCH.value
+        )
+    await normal.sync(scan)
+    async with SessionLocal() as db:
+        current = await db.get(MailAccount, account.id)
+        assert current and current.status == "active" and current.last_error is None

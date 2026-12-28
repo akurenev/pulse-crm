@@ -13,11 +13,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.integrations.s3 import AttachmentStorage
 from app.integrations.secrets import SecretCipher, SecretCipherError
+from app.mail.diagnostics import SMTP_PORTS, MailProblem
 from app.mail.models import MailAccount, MailAttachment, MailFolder, MailLink, MailMessage
 from app.mail.schemas import AccountRead, AttachmentRead, MessageRead
 from app.models import Deal
 from app.security import AuthContext
 from app.services.access import deal_access_condition
+
+
+async def update_sync_status(db: AsyncSession, account: MailAccount) -> None:
+    # A successful login, LIST, or another folder must not hide a failed folder.
+    issue = MailFolder.sync_state["sync_problem"].as_string()
+    code = await db.scalar(
+        sa.select(issue).where(MailFolder.account_id == account.id, issue.is_not(None)).limit(1)
+    )
+    if isinstance(code, str) and code in MailProblem.__members__:
+        account.status = "degraded"
+        account.last_error = MailProblem[code].value
+    elif SMTP_PORTS.get(account.smtp_security) != account.smtp_port:
+        account.status = "degraded"
+        account.last_error = MailProblem.SMTP_PORT.value
+    else:
+        account.status = "active"
+        account.last_error = None
 
 
 def credential_aad(account_id: uuid.UUID) -> bytes:

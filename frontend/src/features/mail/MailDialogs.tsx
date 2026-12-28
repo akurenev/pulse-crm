@@ -1,7 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, Paperclip, Send, X } from "lucide-react";
-import { useDeferredValue, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useDeferredValue, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import { Button } from "../../components/Button";
 import { api, ApiError, remoteEnabled } from "../../lib/api";
@@ -50,6 +50,23 @@ const defaultAccount: MailAccountInput = {
   imap_security: "ssl", smtp_host: "smtp.majordomo.ru", smtp_port: 587, smtp_security: "starttls", sync_days: 30,
 };
 
+const serverOptions = {
+  imap: [{ port: 993, security: "ssl" }, { port: 143, security: "starttls" }],
+  smtp: [{ port: 587, security: "starttls" }, { port: 465, security: "ssl" }],
+} as const;
+type Protocol = keyof typeof serverOptions;
+const protocols = ["imap", "smtp"] as const;
+
+function selectedPort(form: MailAccountInput, protocol: Protocol) {
+  return serverOptions[protocol].find(({ port, security }) =>
+    port === form[`${protocol}_port`] && security === form[`${protocol}_security`],
+  )?.port;
+}
+
+function securityLabel(security: "ssl" | "starttls") {
+  return security === "ssl" ? "SSL/TLS" : "STARTTLS";
+}
+
 export function MailAccountEditor({ account, onClose, onSaved, onDisconnect, onConflict }: {
   account?: MailAccount; onClose: () => void; onSaved: (input: MailAccountInput) => Promise<void>;
   onDisconnect?: () => Promise<void>; onConflict: () => Promise<void>;
@@ -58,9 +75,19 @@ export function MailAccountEditor({ account, onClose, onSaved, onDisconnect, onC
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const warningId = useId();
+  const invalid = protocols.filter((protocol) => !selectedPort(form, protocol));
+  const [showServers] = useState(() => invalid.length > 0);
   const update = <K extends keyof MailAccountInput>(key: K, value: MailAccountInput[K]) => setForm((old) => ({ ...old, [key]: value }));
+  function updateConnection(protocol: Protocol, value: string) {
+    const option = serverOptions[protocol].find(({ port }) => String(port) === value);
+    if (!option) return;
+    setForm((old) => ({ ...old, [`${protocol}_port`]: option.port, [`${protocol}_security`]: option.security }));
+  }
   async function submit(event: FormEvent) {
-    event.preventDefault(); setPending(true); setError("");
+    event.preventDefault();
+    if (invalid.length || pending) return;
+    setPending(true); setError("");
     try { await onSaved({ ...form, username: form.username || form.email }); }
     catch (cause) { setError(mailError(cause)); if (cause instanceof ApiError && cause.status === 409) await onConflict(); }
     finally { setPending(false); }
@@ -70,19 +97,34 @@ export function MailAccountEditor({ account, onClose, onSaved, onDisconnect, onC
       {error ? <p className="mail-alert" role="alert">{error}</p> : null}
       <label>Название<input value={form.display_name} maxLength={160} required onChange={(event) => update("display_name", event.target.value)} /></label>
       <label>Адрес почты<input type="email" placeholder="employee@example.com" value={form.email} required disabled={!!account} autoComplete="off" onChange={(event) => update("email", event.target.value)} /></label>
-      <label>{account?.status === "disabled" ? "Пароль для повторного подключения" : account ? "Новый пароль (пусто — оставить текущий)" : "Пароль ящика"}<input type="password" value={form.password} required={!account || (remoteEnabled && !account.has_credentials)} autoComplete="new-password" onChange={(event) => update("password", event.target.value)} /></label>
+      <label>{account?.status === "disabled" ? "Пароль для повторного подключения" : account ? "Новый пароль (пусто — оставить текущий)" : "Пароль ящика"}<input type="password" value={form.password} disabled={!remoteEnabled} required={remoteEnabled && !account?.has_credentials} autoComplete="new-password" onChange={(event) => update("password", event.target.value)} /></label>
       <label>Загрузить историю за дни<input type="number" min={1} max={365} required value={form.sync_days} onChange={(event) => update("sync_days", Number(event.target.value))} /></label>
-      <details className="mail-server-settings"><summary>Серверы IMAP и SMTP · Majordomo</summary>
-        <p>Предустановлены параметры Majordomo. Используется зашифрованное соединение.</p>
+      {invalid.length > 0 && <p id={warningId} className="mail-alert" role="alert">
+        Порт и защита несовместимы ({invalid.map((protocol) =>
+          `${protocol.toUpperCase()} ${form[`${protocol}_port`]} · ${securityLabel(form[`${protocol}_security`])}`,
+        ).join(", ")}). Выберите подходящий вариант в настройках серверов.
+      </p>}
+      <details className="mail-server-settings" open={showServers}><summary>Серверы IMAP и SMTP · Majordomo</summary>
+        <p>Порт и способ шифрования выбираются вместе.</p>
         <label>Логин (по умолчанию адрес почты)<input value={form.username} disabled={!!account} autoComplete="off" onChange={(event) => update("username", event.target.value)} /></label>
-        <div className="mail-form__row"><label>Сервер IMAP<input value={form.imap_host} disabled={!!account} required onChange={(event) => update("imap_host", event.target.value)} /></label><label>Порт IMAP<input type="number" min={1} max={65535} value={form.imap_port} disabled={!!account} required onChange={(event) => update("imap_port", Number(event.target.value))} /></label></div>
-        <label>Защита IMAP<select value={form.imap_security} disabled={!!account} onChange={(event) => update("imap_security", event.target.value as "ssl" | "starttls")}><option value="ssl">SSL/TLS</option><option value="starttls">STARTTLS</option></select></label>
-        <div className="mail-form__row"><label>Сервер SMTP<input value={form.smtp_host} disabled={!!account} required onChange={(event) => update("smtp_host", event.target.value)} /></label><label>Порт SMTP<input type="number" min={1} max={65535} value={form.smtp_port} disabled={!!account} required onChange={(event) => update("smtp_port", Number(event.target.value))} /></label></div>
-        <label>Защита SMTP<select value={form.smtp_security} disabled={!!account} onChange={(event) => update("smtp_security", event.target.value as "ssl" | "starttls")}><option value="starttls">STARTTLS</option><option value="ssl">SSL/TLS</option></select></label>
-        {account ? <p>Для смены серверов отключите и заново подключите ящик.</p> : null}
+        {protocols.map((protocol) => <div key={protocol} className="mail-form__row">
+          <label>Сервер {protocol.toUpperCase()}
+            <input value={form[`${protocol}_host`]} disabled={!!account} required onChange={(event) => update(`${protocol}_host`, event.target.value)} />
+          </label>
+          <label>Порт и защита {protocol.toUpperCase()}
+            <select required disabled={pending} value={selectedPort(form, protocol) ?? ""}
+              aria-invalid={invalid.includes(protocol)} aria-describedby={invalid.includes(protocol) ? warningId : undefined}
+              onChange={(event) => updateConnection(protocol, event.target.value)}>
+              {invalid.includes(protocol) && <option value="" disabled>Выберите вариант</option>}
+              {serverOptions[protocol].map(({ port, security }) =>
+                <option key={port} value={port}>{securityLabel(security)} · {port}</option>)}
+            </select>
+          </label>
+        </div>)}
+        {account ? <p>Для смены адреса сервера или логина отключите и заново подключите ящик.</p> : null}
       </details>
       {!remoteEnabled ? <p className="mail-muted">Демонстрационный режим: подключение к серверам и отправка писем не выполняются. Не вводите настоящий пароль.</p> : null}
-      <div className="dialog-actions"><Button type="button" onClick={onClose} disabled={pending}>Отмена</Button><Button variant="primary" type="submit" disabled={pending}>{pending ? "Сохраняем…" : account?.status === "disabled" ? "Подключить повторно" : account ? "Сохранить настройки" : "Подключить ящик"}</Button></div>
+      <div className="dialog-actions"><Button type="button" onClick={onClose} disabled={pending}>Отмена</Button><Button variant="primary" type="submit" disabled={pending || invalid.length > 0}>{pending ? "Сохраняем…" : account?.status === "disabled" ? "Подключить повторно" : account ? "Сохранить настройки" : "Подключить ящик"}</Button></div>
     </form>
     {account && account.status !== "disabled" && onDisconnect ? <div className="mail-disconnect">
       {confirmDisconnect ? <><p>Отключить ящик? Синхронизация остановится, доступ к письмам в почте закроется. Копии в сделках сохранятся.</p><Button variant="danger" disabled={pending} onClick={() => { setPending(true); void onDisconnect().catch((cause: unknown) => { setError(mailError(cause)); if (cause instanceof ApiError && cause.status === 409) void onConflict(); }).finally(() => setPending(false)); }}>Да, отключить ящик</Button><Button variant="ghost" onClick={() => setConfirmDisconnect(false)} disabled={pending}>Оставить</Button></> : <Button variant="ghost" onClick={() => setConfirmDisconnect(true)}>Отключить ящик</Button>}

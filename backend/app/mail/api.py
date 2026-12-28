@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import make_msgid
 
 import sqlalchemy as sa
@@ -21,10 +21,12 @@ from app.integrations.s3 import (
     AttachmentValidationError,
     StoredObject,
 )
+from app.mail.diagnostics import IMAP_PORTS, SMTP_PORTS, MailProblem
 from app.mail.models import MailAccount, MailAttachment, MailFolder, MailLink, MailMessage
 from app.mail.schemas import (
     AccountCreate,
     AccountPage,
+    AccountPreferences,
     AccountRead,
     AccountUpdate,
     AttachmentRead,
@@ -54,8 +56,10 @@ from app.mail.service import (
     require_message,
     require_version,
     storage_for,
+    update_sync_status,
 )
-from app.models import NoteAttachment
+from app.mail.transport import MailTransportError
+from app.models import BackgroundJob, NoteAttachment
 from app.pagination import decode_cursor, encode_cursor
 from app.security import CurrentMutationUser, CurrentUser
 from app.services.access import ensure_deal_access
@@ -65,6 +69,7 @@ from app.services.jobs import enqueue_job
 
 router = APIRouter(prefix="/mail", tags=["personal-mail"], route_class=PrivateValidationRoute)
 MAX_MAIL_ATTACHMENTS = 10
+MANUAL_SYNC_SECONDS = 5
 
 
 async def _cleanup_objects(
@@ -108,21 +113,91 @@ async def _virtual_folder(db: AsyncSession, account: MailAccount, kind: str) -> 
     return folder
 
 
+def _accounts(context: CurrentUser) -> sa.Select[tuple[MailAccount]]:
+    return sa.select(MailAccount).where(
+        MailAccount.workspace_id == context.workspace_id,
+        MailAccount.owner_id == context.user_id,
+        MailAccount.status != "disconnected",
+    )
+
+
+def _eligible_default(account: MailAccount) -> bool:
+    return account.status != "disabled" and account.encrypted_credentials is not None
+
+
+ACCOUNT_ORDER = (MailAccount.sort_order.asc().nulls_last(), MailAccount.created_at, MailAccount.id)
+
+
+async def _saved_account(
+    db: AsyncSession, context: CurrentUser, account: MailAccount
+) -> AccountRead:
+    item = account_read(account)
+    if not item.is_default and _eligible_default(account):
+        # The first connected mailbox is the implicit default until the owner chooses one.
+        default_id = await db.scalar(
+            _accounts(context)
+            .with_only_columns(MailAccount.id)
+            .where(MailAccount.status != "disabled", MailAccount.encrypted_credentials.is_not(None))
+            .order_by(MailAccount.is_default.desc(), *ACCOUNT_ORDER)
+            .limit(1)
+        )
+        item.is_default = item.id == default_id
+    return item
+
+
 @router.get("/accounts", response_model=AccountPage)
 async def list_accounts(
     context: CurrentUser, db: AsyncSession = Depends(get_session)
 ) -> AccountPage:
-    accounts = await db.scalars(
-        sa.select(MailAccount)
-        .where(
-            MailAccount.workspace_id == context.workspace_id,
-            MailAccount.owner_id == context.user_id,
-            MailAccount.status != "disconnected",
-        )
-        .order_by(MailAccount.created_at, MailAccount.id)
-        .limit(100)
+    accounts = await db.scalars(_accounts(context).order_by(*ACCOUNT_ORDER).limit(100))
+    items = [account_read(account) for account in accounts]
+    if not any(item.is_default for item in items):
+        for item in items:
+            if item.status != "disabled" and item.has_credentials:
+                item.is_default = True
+                break
+    return AccountPage(items=items)
+
+
+@router.put("/accounts/preferences", response_model=AccountPage)
+async def set_account_preferences(
+    payload: AccountPreferences,
+    context: CurrentMutationUser,
+    db: AsyncSession = Depends(get_session),
+) -> AccountPage:
+    # Lock only this owner's rows, in a fixed order independent of the requested sort.
+    rows = await db.scalars(
+        _accounts(context).order_by(MailAccount.id).limit(101).with_for_update()
     )
-    return AccountPage(items=[account_read(account) for account in accounts])
+    accounts = {account.id: account for account in rows}
+    if accounts.keys() != set(payload.account_ids):
+        raise HTTPException(409, "mail account list has changed; reload and try again")
+    default_id = payload.default_account_id
+    if default_id is None:
+        if any(_eligible_default(account) for account in accounts.values()):
+            raise HTTPException(422, "select a connected default mail account")
+    elif not _eligible_default(accounts[default_id]):
+        raise HTTPException(409, "the default mail account is not connected")
+
+    # Clear the previous selection before setting the next one under the unique index.
+    # Layout changes must not invalidate credentials or interrupt an in-flight sync.
+    for index, account_id in enumerate(payload.account_ids):
+        account = accounts[account_id]
+        account.sort_order = index
+        if account_id != default_id:
+            account.is_default = False
+    await db.flush()
+    if default_id is not None:
+        accounts[default_id].is_default = True
+    await db.commit()
+    return AccountPage(items=[account_read(accounts[key]) for key in payload.account_ids])
+
+
+def _check_ports(settings: AccountCreate | MailAccount) -> None:
+    if IMAP_PORTS.get(settings.imap_security) != settings.imap_port:
+        raise HTTPException(422, MailProblem.IMAP_PORT.value)
+    if SMTP_PORTS.get(settings.smtp_security) != settings.smtp_port:
+        raise HTTPException(422, MailProblem.SMTP_PORT.value)
 
 
 @router.post("/accounts", response_model=AccountRead, status_code=201)
@@ -132,6 +207,7 @@ async def create_account(
     context: CurrentMutationUser,
     db: AsyncSession = Depends(get_session),
 ) -> AccountRead:
+    _check_ports(payload)
     cipher = cipher_for(request)
     email = str(payload.email).casefold()
     account = await db.scalar(
@@ -217,7 +293,7 @@ async def create_account(
     except IntegrityError:
         await db.rollback()
         raise HTTPException(409, "this mail account is already connected") from None
-    return account_read(account)
+    return await _saved_account(db, context, account)
 
 
 @router.patch("/accounts/{account_id}", response_model=AccountRead)
@@ -230,6 +306,14 @@ async def update_account(
 ) -> AccountRead:
     account = await require_account(db, context, account_id, lock=True)
     require_version(account.version, payload.expected_version)
+    # A saved password may be reused only on the original hosts and login.
+    for field in ("imap_port", "imap_security", "smtp_port", "smtp_security"):
+        if (value := getattr(payload, field)) is not None:
+            setattr(account, field, value)
+    if payload.status == "active" or payload.model_fields_set.intersection(
+        {"imap_port", "imap_security", "smtp_port", "smtp_security"}
+    ):
+        _check_ports(account)
     if payload.display_name is not None:
         account.display_name = payload.display_name
     if payload.sync_days is not None:
@@ -246,9 +330,11 @@ async def update_account(
         if payload.status == "active" and account.encrypted_credentials is None:
             raise HTTPException(409, "supply a password to reconnect the mailbox")
         account.status = payload.status
+        if account.status == "disabled":
+            account.is_default = False
     account.version += 1
     await db.commit()
-    return account_read(account)
+    return await _saved_account(db, context, account)
 
 
 @router.delete("/accounts/{account_id}", status_code=204)
@@ -261,6 +347,8 @@ async def disconnect_account(
     account = await require_account(db, context, account_id, lock=True)
     require_version(account.version, expected_version)
     account.status = "disconnected"
+    account.is_default = False
+    account.sort_order = None
     account.encrypted_credentials = None
     account.credentials_key_id = None
     account.last_error = None
@@ -305,13 +393,13 @@ async def check_account(
         raise HTTPException(503, "mail transport is not configured")
     try:
         await transport.check(account, decrypt_credentials(account, cipher_for(request)))
-    except Exception:
+    except Exception as exc:
         account.status = "degraded"
-        account.last_error = "Mail connection failed. Check the server settings and password."
+        problem = exc.problem if isinstance(exc, MailTransportError) else MailProblem.SERVER
+        account.last_error = problem.value
         result = CheckRead(healthy=False, detail=account.last_error)
     else:
-        account.status = "active"
-        account.last_error = None
+        await update_sync_status(db, account)
         result = CheckRead(healthy=True)
     account.version += 1
     await db.commit()
@@ -326,13 +414,30 @@ async def sync_account(
 ) -> QueueRead:
     account = await require_account(db, context, account_id, lock=True)
     _connected(account)
-    bucket = datetime.now(UTC).strftime("%Y%m%d%H%M")
+    # An automatic scan in this minute may already have finished. A manual refresh
+    # needs a distinct job, with its own short cooldown across fixed-window edges.
+    now = datetime.now(UTC)
+    bucket = int(now.timestamp()) // MANUAL_SYNC_SECONDS
+    key = f"mail-manual-sync:{account.id}:"
+    recent = await db.scalar(
+        sa.select(BackgroundJob.id)
+        .where(
+            BackgroundJob.workspace_id == context.workspace_id,
+            BackgroundJob.dedupe_key.in_([f"{key}{bucket}", f"{key}{bucket - 1}"]),
+            BackgroundJob.created_at > now - timedelta(seconds=MANUAL_SYNC_SECONDS),
+        )
+        .limit(1)
+    )
+    if recent is not None:
+        raise HTTPException(
+            429, "mail sync already requested", headers={"Retry-After": str(MANUAL_SYNC_SECONDS)}
+        )
     await enqueue_job(
         db,
         "mail.sync",
-        {"account_id": str(account.id)},
+        {"account_id": str(account.id), "manual": True},
         workspace_id=context.workspace_id,
-        dedupe_key=f"mail-sync:{account.id}:{bucket}",
+        dedupe_key=f"{key}{bucket}",
     )
     await db.commit()
     return QueueRead(queued=True)

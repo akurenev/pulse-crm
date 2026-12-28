@@ -68,3 +68,53 @@ test("keeps the response above its quote and the composer actions in reach", asy
   await expect(dialog.getByRole("button", { name: "Отправить" })).toBeInViewport({ ratio: 1 });
   await expect(dialog.getByRole("button", { name: "Сохранить черновик" })).toBeInViewport({ ratio: 1 });
 });
+
+test("orders mailboxes and chooses an independent default without changing the sender", async ({ page }, testInfo) => {
+  const manage = page.getByRole("button", { name: "Управление почтой" });
+  const account = page.getByRole("combobox", { name: "Мой ящик" });
+  const pageErrors: string[] = [];
+  page.on("pageerror", (e) => pageErrors.push(e.name));
+  page.on("console", (msg) => { if (msg.type() === "error") pageErrors.push(msg.text()); });
+  await expect(page).toHaveURL(/\/mail$/);
+  await expect(page).toHaveTitle(/Pulse/i);
+  for (const [name, email] of [["Отдел продаж", "sales@example.com"], ["Поддержка", "help@example.com"]]) {
+    await manage.click();
+    await page.getByRole("menuitem", { name: "Добавить почтовый ящик" }).click();
+    const editor = page.getByRole("dialog", { name: "Подключить рабочую почту" });
+    await editor.getByLabel("Название").fill(name);
+    await editor.getByLabel("Адрес почты", { exact: true }).fill(email);
+    await editor.getByText(/Серверы IMAP и SMTP/).click();
+    const smtp = editor.getByRole("combobox", { name: "Порт и защита SMTP" });
+    await expect(smtp).toHaveValue("587");
+    await smtp.selectOption("465");
+    await expect(smtp).toHaveValue("465");
+    await editor.getByRole("button", { name: "Подключить ящик" }).click();
+    await expect(editor).toBeHidden();
+    await expect(account.locator("option:checked")).toHaveText(email);
+  }
+  const openSettings = async () => {
+    await manage.click();
+    await page.getByRole("menuitem", { name: "Порядок и основной ящик" }).click();
+  };
+  await account.selectOption({label: "employee@example.com"});
+  await openSettings();
+  const dialog = page.getByRole("dialog", { name: "Порядок и основной ящик" });
+  const [first, second, third] = ["employee@example.com", "sales@example.com", "help@example.com"];
+  await dialog.getByRole("button", {name: "Переместить выше — " + second}).click();
+  const choice = dialog.getByRole("radio", {name: "Основной ящик — help@example.com"});
+  await choice.check();
+  await expect(choice).toBeChecked();
+  await expect(dialog.locator("li").first().locator("strong")).toHaveText(second);
+  await expect(dialog.getByRole("button", { name: "Сохранить" })).toBeInViewport({ ratio: 1 });
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await page.screenshot({path: testInfo.outputPath("mailbox-layout.png"), animations: "disabled"});
+  await dialog.getByRole("button", { name: "Сохранить" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(account.locator("option")).toHaveText([second, first, third]);
+  await expect(account.locator("option:checked")).toHaveText("employee@example.com");
+  await openSettings();
+  await expect(choice).toBeChecked();
+  await dialog.getByRole("button", { name: "Отмена" }).click();
+  await expect(page.locator("vite-error-overlay")).toHaveCount(0);
+  expect(pageErrors).toEqual([]);
+});
