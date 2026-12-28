@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import re
@@ -16,7 +17,7 @@ import jwt
 import sqlalchemy as sa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 from app.config import Settings
 from app.integrations.android_subscriptions import active_devices, decrypt_device
@@ -36,6 +37,7 @@ from app.services.jobs import SessionFactory
 PACKAGE = "org.pulsecrm.mobile"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
+MAX_CONFIG_BYTES = 1_048_576
 
 
 class FirebaseClient(BaseModel):
@@ -45,10 +47,16 @@ class FirebaseClient(BaseModel):
     sender_id: str = Field(pattern=r"^[0-9]{1,24}$")
 
 
-def _read(path: Path) -> dict[str, Any]:
-    with path.open("rb") as stream:
-        raw = stream.read(1_048_577)
-    if len(raw) > 1_048_576:
+def _read(source: Path | SecretStr) -> dict[str, Any]:
+    if isinstance(source, Path):
+        with source.open("rb") as stream:
+            raw = stream.read(MAX_CONFIG_BYTES + 1)
+    else:
+        encoded = source.get_secret_value()
+        if len(encoded) > 4 * ((MAX_CONFIG_BYTES + 2) // 3):
+            raise ValueError("oversized configuration")
+        raw = base64.b64decode(encoded, validate=True)
+    if len(raw) > MAX_CONFIG_BYTES:
         raise ValueError("oversized configuration")
     data = json.loads(raw)
     if not isinstance(data, dict):
@@ -59,13 +67,19 @@ def _read(path: Path) -> dict[str, Any]:
 def load_android_push(
     settings: Settings, client: httpx.AsyncClient, cipher: SecretCipher, sessions: SessionFactory
 ) -> AndroidPushSender | None:
-    if not settings.fcm_client_file and not settings.fcm_credentials_file:
+    files = settings.fcm_client_file, settings.fcm_credentials_file
+    encoded = settings.fcm_client_b64, settings.fcm_credentials_b64
+    sources = [pair for pair in (files, encoded) if pair != (None, None)]
+    if not sources:
         return None
     try:
-        if not settings.fcm_client_file or not settings.fcm_credentials_file:
+        if len(sources) != 1:
+            raise ValueError("mixed configuration")
+        client_source, credentials_source = sources[0]
+        if not client_source or not credentials_source:
             raise ValueError("incomplete configuration")
-        services = _read(settings.fcm_client_file)
-        account = _read(settings.fcm_credentials_file)
+        services = _read(client_source)
+        account = _read(credentials_source)
         project = services["project_info"]
         (selected,) = (
             entry
@@ -93,7 +107,7 @@ def load_android_push(
             raise ValueError("invalid signing key")
         return AndroidPushSender(firebase, client, cipher, sessions, email, key)
     except Exception:
-        # Pydantic and credential parsing errors can contain file contents.
+        # Pydantic and credential parsing errors can contain secrets.
         logging.getLogger(__name__).warning("Android push disabled: check Firebase configuration")
         return None
 

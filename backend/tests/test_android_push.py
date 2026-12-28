@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import uuid
 from collections.abc import AsyncIterator
@@ -90,8 +91,13 @@ async def fcm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
             }
         )
     )
+    for source in ("CLIENT_FILE", "CREDENTIALS_FILE", "CLIENT_B64", "CREDENTIALS_B64"):
+        monkeypatch.delenv(f"PULSE_FCM_{source}", raising=False)
     settings = Settings(
-        job_runner_enabled=True, fcm_client_file=services, fcm_credentials_file=account
+        _env_file=None,
+        job_runner_enabled=True,
+        fcm_client_file=services,
+        fcm_credentials_file=account,
     )
     cipher = SecretCipher(b"t" * 32)
     record = SimpleNamespace(
@@ -164,6 +170,44 @@ async def _queued(client: httpx.AsyncClient, headers: dict[str, str]) -> Notific
         delivery = await db.get(NotificationDelivery, uuid.UUID(response.json()["delivery_id"]))
         assert delivery and delivery.channel == "android_push"
         return delivery
+
+
+async def test_android_config_from_environment(
+    fcm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = fcm.settings.fcm_client_file
+    account = fcm.settings.fcm_credentials_file
+    client_json = client.read_bytes()
+    client_b64 = base64.b64encode(client_json).decode()
+    account_b64 = base64.b64encode(account.read_bytes()).decode()
+
+    def load(settings: Settings) -> bool:
+        return load_android_push(settings, fcm.http, fcm.cipher, SessionLocal) is not None
+
+    assert not load(Settings(_env_file=None))
+    assert "Android push disabled" not in caplog.text
+    monkeypatch.setenv("PULSE_FCM_CLIENT_B64", client_b64)
+    assert not load(Settings(_env_file=None))
+    assert not load(Settings(_env_file=None, fcm_credentials_file=account))
+    monkeypatch.setenv("PULSE_FCM_CREDENTIALS_B64", account_b64)
+    settings = Settings(_env_file=None)
+    sender = load_android_push(settings, fcm.http, fcm.cipher, SessionLocal)
+    assert sender is not None and sender.firebase.api_key == "example-client-key"
+    assert await sender._access_token() == "example-bearer"
+    assert not load(Settings(_env_file=None, fcm_client_file=client, fcm_credentials_file=account))
+    for invalid in (
+        "",
+        "!" + client_b64,
+        base64.b64encode(b"not JSON").decode(),
+        base64.b64encode(client_json.replace(PACKAGE.encode(), b"com.example.wrong")).decode(),
+        base64.b64encode(client_json.ljust(1_048_577)).decode(),
+    ):
+        assert not load(Settings(_env_file=None, fcm_client_b64=invalid))
+
+    assert "Android push disabled" in caplog.text
+    secrets = (client_b64, account_b64, "example-client-key", "test@example.com", "PRIVATE KEY")
+    for secret in secrets:
+        assert secret not in repr(settings) + settings.model_dump_json() + caplog.text
 
 
 async def test_android_config_is_private(
