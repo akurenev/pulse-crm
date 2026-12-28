@@ -113,8 +113,8 @@ async def _virtual_folder(db: AsyncSession, account: MailAccount, kind: str) -> 
     return folder
 
 
-def _accounts(context: CurrentUser) -> sa.Select[tuple[MailAccount]]:
-    return sa.select(MailAccount).where(
+def _account_scope(context: CurrentUser) -> sa.ColumnElement[bool]:
+    return sa.and_(
         MailAccount.workspace_id == context.workspace_id,
         MailAccount.owner_id == context.user_id,
         MailAccount.status != "disconnected",
@@ -135,8 +135,8 @@ async def _saved_account(
     if not item.is_default and _eligible_default(account):
         # The first connected mailbox is the implicit default until the owner chooses one.
         default_id = await db.scalar(
-            _accounts(context)
-            .with_only_columns(MailAccount.id)
+            sa.select(MailAccount.id)
+            .where(_account_scope(context))
             .where(MailAccount.status != "disabled", MailAccount.encrypted_credentials.is_not(None))
             .order_by(MailAccount.is_default.desc(), *ACCOUNT_ORDER)
             .limit(1)
@@ -149,7 +149,9 @@ async def _saved_account(
 async def list_accounts(
     context: CurrentUser, db: AsyncSession = Depends(get_session)
 ) -> AccountPage:
-    accounts = await db.scalars(_accounts(context).order_by(*ACCOUNT_ORDER).limit(100))
+    accounts = await db.scalars(
+        sa.select(MailAccount).where(_account_scope(context)).order_by(*ACCOUNT_ORDER).limit(100)
+    )
     items = [account_read(account) for account in accounts]
     if not any(item.is_default for item in items):
         for item in items:
@@ -167,7 +169,11 @@ async def set_account_preferences(
 ) -> AccountPage:
     # Lock only this owner's rows, in a fixed order independent of the requested sort.
     rows = await db.scalars(
-        _accounts(context).order_by(MailAccount.id).limit(101).with_for_update()
+        sa.select(MailAccount)
+        .where(_account_scope(context))
+        .order_by(MailAccount.id)
+        .limit(101)
+        .with_for_update()
     )
     accounts = {account.id: account for account in rows}
     if accounts.keys() != set(payload.account_ids):
