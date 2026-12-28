@@ -562,12 +562,25 @@ async def mirror_delivered_in_app_notification(
     delivery: NotificationDelivery,
     now: datetime,
 ) -> NotificationDelivery | None:
+    if delivery.channel != "in_app":
+        return None
+    return await enqueue_rule_push_delivery(session, delivery=delivery, now=now)
+
+
+async def enqueue_rule_push_delivery(
+    session: AsyncSession,
+    *,
+    delivery: NotificationDelivery,
+    now: datetime,
+) -> NotificationDelivery | None:
+    """Choose subscribed transports at dispatch time for both push-enabled rule modes."""
     if (
-        delivery.channel != "in_app"
+        delivery.channel not in {"in_app", "push"}
         or delivery.audience is not NotificationAudience.employee
         or delivery.recipient_id is None
     ):
         return None
+    prefix = "web-push:in-app" if delivery.channel == "in_app" else "push:rule"
     queued = await enqueue_web_push_delivery(
         session,
         workspace_id=delivery.workspace_id,
@@ -578,7 +591,7 @@ async def mirror_delivered_in_app_notification(
         template_id=delivery.template_id,
         target_entity_type=delivery.target_entity_type,
         target_entity_id=delivery.target_entity_id,
-        dedupe_key=f"web-push:in-app:{delivery.id}",
+        dedupe_key=f"{prefix}:{delivery.id}",
         scheduled_at=now,
     )
     return queued.delivery if queued else None
@@ -853,6 +866,7 @@ __all__ = [
     "endpoint_hash",
     "enqueue_web_push_delivery",
     "enqueue_personal_mail_push_delivery",
+    "enqueue_rule_push_delivery",
     "has_active_subscription",
     "is_trusted_test_push_delivery",
     "mail_subject_for_push",

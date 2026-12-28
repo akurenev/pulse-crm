@@ -311,23 +311,28 @@ describe("SettingsPage pipeline routing", () => {
     });
   });
 
-  it("limits employee notifications to the in-app channel and binds the recipient id", async () => {
+  it("offers verified employee channels only and keeps push separate from client channels", async () => {
     const user = userEvent.setup();
     const onCreated = vi.fn();
     renderEditor(<NotificationEditor pipelines={routingPipelines} currentUserId="user-test" availableUsers={workspaceUsers} onCancel={vi.fn()} onCreated={onCreated} />);
 
     const audience = screen.getByRole("combobox", { name: "Получатель" });
     const channel = screen.getByRole("combobox", { name: "Канал" });
-    expect(within(channel).getAllByRole("option").map((option) => option.textContent)).toEqual(["В приложении"]);
+    const employeeChannels = ["В приложении и Push", "Push", "Только в приложении"];
+    expect(within(channel).getAllByRole("option").map((option) => option.textContent)).toEqual(employeeChannels);
+    expect(channel).toHaveValue("in_app");
+    await user.selectOptions(channel, "push");
+    expect(screen.getByText(/Push придёт только на устройства/)).toBeVisible();
 
     await user.selectOptions(audience, "client");
     expect(channel).toHaveValue("email");
-    expect(within(channel).getAllByRole("option").map((option) => option.textContent)).toEqual(["В приложении", "Email", "Telegram", "MAX"]);
+    expect(within(channel).getAllByRole("option").map((option) => option.textContent)).toEqual(["Email", "Telegram", "MAX"]);
+    expect(screen.queryByText(/Push придёт/)).not.toBeInTheDocument();
     await user.selectOptions(channel, "telegram");
     await user.selectOptions(audience, "employee");
 
     expect(channel).toHaveValue("in_app");
-    expect(within(channel).getAllByRole("option").map((option) => option.textContent)).toEqual(["В приложении"]);
+    expect(within(channel).getAllByRole("option").map((option) => option.textContent)).toEqual(employeeChannels);
     const employeeRecipient = screen.getByRole("combobox", { name: "Сотрудник" });
     expect(within(employeeRecipient).getAllByRole("option").map((option) => option.textContent)).toEqual(["Администратор", "Сотрудник Б"]);
     await user.selectOptions(employeeRecipient, "employee-b");
@@ -339,6 +344,40 @@ describe("SettingsPage pipeline routing", () => {
       audience: "employee",
       channel: "in_app",
       recipients: [{ address: "employee-b", recipient_id: "employee-b" }],
+    });
+  });
+
+  it.each([
+    ["push", "deal.stage_changed"],
+    ["in_app_only", "deal.created"],
+  ])("saves %s for a specific deal event, stage, employee and delay", async (channel, eventType) => {
+    const user = userEvent.setup();
+    const onCreated = vi.fn();
+    renderEditor(<NotificationEditor pipelines={routingPipelines} currentUserId="user-test" availableUsers={workspaceUsers} onCancel={vi.fn()} onCreated={onCreated} />);
+
+    await user.selectOptions(screen.getByLabelText("Канал"), channel);
+    await user.selectOptions(screen.getByLabelText("Событие"), eventType);
+    if (eventType === "deal.stage_changed") {
+      expect(screen.getByText(/на который переходит сделка/)).toBeVisible();
+    } else {
+      expect(screen.getByText(/только в колокольчике/)).toBeVisible();
+      expect(screen.queryByText(/Приложение Android/)).not.toBeInTheDocument();
+    }
+    await user.selectOptions(screen.getByLabelText("Сотрудник"), "employee-b");
+    await user.selectOptions(screen.getByLabelText("Воронка"), "pipeline-sales");
+    await user.selectOptions(screen.getByLabelText("Этап"), "sales-won");
+    await user.type(screen.getByLabelText("Название правила"), "Событие сделки");
+    await user.clear(screen.getByLabelText("Задержка, минут"));
+    await user.type(screen.getByLabelText("Задержка, минут"), "15");
+    await user.click(screen.getByRole("button", { name: "Создать правило" }));
+
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    const [rule, template] = onCreated.mock.calls[0];
+    expect(template).toMatchObject({ channel, subject_template: "{event_title}", body_template: "{event_summary}" });
+    expect(rule).toMatchObject({
+      channel, audience: "employee", event_type: eventType, template_id: template.id,
+      recipients: [{ address: "employee-b", recipient_id: "employee-b" }],
+      pipeline_id: "pipeline-sales", stage_id: "sales-won", delay_seconds: 900, is_enabled: true,
     });
   });
 

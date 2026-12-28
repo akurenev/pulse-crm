@@ -12,6 +12,7 @@ import {
   LogOut,
   Mail,
   Menu,
+  Server,
   Settings,
   Smartphone,
   Users,
@@ -21,6 +22,7 @@ import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent } from "react";
 
 import { users } from "../../data/demo";
+import { isAndroidClient } from "../../lib/android-push";
 import { api, remoteEnabled } from "../../lib/api";
 import { useAuth } from "../../state/auth-store";
 import { CrmProvider } from "../../state/crm-store";
@@ -72,6 +74,15 @@ const realtimeEventTypes = [
 const REALTIME_REFRESH_DEBOUNCE_MS = 250;
 const REALTIME_FALLBACK_INTERVAL_MS = 15_000;
 
+type ServerMenuBridge = {
+  postMessage: (command: "ready" | "signed-out" | "open") => void;
+};
+
+function serverMenuBridge() {
+  const bridge = (window as Window & { PulseServerMenu?: ServerMenuBridge }).PulseServerMenu;
+  return isAndroidClient() && typeof bridge?.postMessage === "function" ? bridge : undefined;
+}
+
 export function AppShell() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const { session, logout, refreshSession } = useAuth();
@@ -92,6 +103,13 @@ export function AppShell() {
   const mobileTitle = navigation.find((item) => item.to === location.pathname)?.label
     ?? (location.pathname === "/settings" ? "Настройки" : "Pulse CRM");
   useRealtimeRefresh(refreshSession);
+  useEffect(() => {
+    // Keep the native address visible until the authenticated menu is mounted.
+    const bridge = serverMenuBridge();
+    if (!bridge) return;
+    bridge.postMessage("ready");
+    return () => bridge.postMessage("signed-out");
+  }, []);
 
   return (
     <CrmProvider key={crmIdentityKey} currentUser={currentUser} userRole={session?.user.role}>
@@ -310,6 +328,7 @@ function useRealtimeRefresh(refreshSession: (options?: { failClosed?: boolean })
 
 function UserMenu({ user, email, onLogout }: { user: UserSummary; email: string; onLogout: () => Promise<void> }) {
   const [showAndroid, setShowAndroid] = useState(false);
+  const serverMenu = serverMenuBridge();
   const trigger = useRef<HTMLButtonElement>(null);
   return (
     <Dialog.Root open={showAndroid} onOpenChange={setShowAndroid}>
@@ -322,6 +341,9 @@ function UserMenu({ user, email, onLogout }: { user: UserSummary; email: string;
             onCloseAutoFocus={(event) => { if (showAndroid) event.preventDefault(); }}>
             <div className="user-menu__identity"><strong>{user.name}</strong><small>{email}</small></div>
             <DropdownMenu.Separator />
+            {serverMenu && (
+              <DropdownMenu.Item onSelect={() => serverMenu.postMessage("open")}><Server size={16} /> Сервер CRM</DropdownMenu.Item>
+            )}
             <DropdownMenu.Item onSelect={() => setShowAndroid(true)}><Smartphone size={16} /> Приложение для Android</DropdownMenu.Item>
             <DropdownMenu.Item onSelect={() => void onLogout()}><LogOut size={16} /> Выйти</DropdownMenu.Item>
           </DropdownMenu.Content>

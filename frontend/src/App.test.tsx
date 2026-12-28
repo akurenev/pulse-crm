@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, useLocation } from "react-router-dom";
 
@@ -28,7 +29,11 @@ beforeEach(() => {
   authState.session = null;
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 function renderApp(initialEntry: string) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -43,6 +48,30 @@ function renderApp(initialEntry: string) {
 }
 
 describe("authentication routing", () => {
+  it("moves the server controls into the Android account menu only after login", async () => {
+    const postMessage = vi.fn();
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("PulseAndroid/1.3");
+    vi.stubGlobal("PulseServerMenu", { postMessage });
+    const login = renderApp("/login");
+    expect(postMessage).not.toHaveBeenCalled();
+    login.unmount();
+
+    authState.status = "authenticated";
+    authState.session = {
+      user: { id: "demo", email: "demo@example.com", full_name: "Тест", role: "employee" },
+      workspace: { id: "workspace-test", name: "Test", slug: "test", timezone: "UTC", currency: "RUB" },
+      csrf_token: "",
+    };
+    const user = userEvent.setup();
+    const workspace = renderApp("/deals");
+    await waitFor(() => expect(postMessage).toHaveBeenCalledWith("ready"));
+    await user.click(screen.getAllByRole("button", { name: "Аккаунт Тест" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "Сервер CRM" }));
+    expect(postMessage).toHaveBeenLastCalledWith("open");
+    workspace.unmount();
+    expect(postMessage).toHaveBeenLastCalledWith("signed-out");
+  });
+
   it("returns to MCP consent after login without carrying parameters", async () => {
     renderApp("/mcp/consent?client=ignored#ignored");
     await waitFor(() => expect(screen.getByRole("status", { name: "Маршрут входа" }).textContent)

@@ -1055,6 +1055,22 @@ async def test_deal_assignee_update_is_versioned_and_workspace_scoped(
         assert task_realtime is not None
         assert task_realtime.payload["entity_id"] == str(materialized_task_id)
 
+    # Saving an unchanged assignee must not trigger a second assignment push.
+    unchanged = await client.patch(
+        f"/api/v1/deals/{deal_id}",
+        headers=headers,
+        json={"expected_version": assigned.json()["version"], "assignee_id": str(assignee_id)},
+    )
+    assert unchanged.status_code == 200
+    async with SessionLocal() as db:
+        count = await db.scalar(
+            sa.select(sa.func.count()).select_from(OutboxEvent).where(
+                OutboxEvent.aggregate_id == deal_id,
+                OutboxEvent.event_type == "deal.assigned",
+            )
+        )
+        assert count == 1
+
 
 @pytest.mark.asyncio
 async def test_deal_soft_delete_is_versioned_and_cancels_purchase_schedule(
@@ -1503,6 +1519,19 @@ async def test_required_fields_block_stage_transition_and_versions_conflict(
     assert moved.status_code == 200, moved.text
     assert moved.json()["stage_id"] == target_stage["id"]
     assert moved.json()["version"] == 3
+
+    async with SessionLocal() as db:
+        transition = await db.scalar(
+            sa.select(OutboxEvent).where(
+                OutboxEvent.aggregate_id == uuid.UUID(deal_id),
+                OutboxEvent.event_type == "deal.stage_changed",
+            )
+        )
+        assert transition is not None
+        assert transition.payload["pipeline_id"] == pipeline["id"]
+        assert transition.payload["stage_id"] == target_stage["id"]
+        assert transition.payload["to_stage_id"] == target_stage["id"]
+        assert transition.payload["from_stage_id"] == initial_stage["id"]
 
     stale = await client.patch(
         f"/api/v1/deals/{deal_id}",

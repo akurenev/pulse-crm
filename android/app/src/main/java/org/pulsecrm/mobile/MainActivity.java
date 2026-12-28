@@ -29,7 +29,6 @@ import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -41,8 +40,12 @@ import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
+import androidx.webkit.WebMessageCompat;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
 
 import java.io.ByteArrayInputStream;
+import java.util.Collections;
 
 public final class MainActivity extends ComponentActivity {
     private static final String SERVER = "server";
@@ -62,6 +65,7 @@ public final class MainActivity extends ComponentActivity {
     private Screen screen;
     private EditText address;
     private Button domain, submit, secondary;
+    private AlertDialog serverMenu;
     private ProgressBar progress;
     private FrameLayout page;
 
@@ -188,17 +192,47 @@ public final class MainActivity extends ComponentActivity {
         });
     }
 
+    private void registerServerMenu(WebView view, Server current) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return;
+        WebViewCompat.addWebMessageListener(view, "PulseServerMenu", Collections.singleton(current.origin),
+                (source, message, origin, mainFrame, reply) -> {
+                    if (source != web || server != current || !mainFrame || !current.accepts(origin.toString())
+                            || !current.accepts(source.getUrl())
+                            || message.getType() != WebMessageCompat.TYPE_STRING) return;
+                    String command = message.getData();
+                    if ("signed-out".equals(command)) {
+                        restoreServerBar();
+                    } else if (current.isWorkspacePage(source.getUrl())) {
+                        if ("ready".equals(command)) domain.setVisibility(View.GONE);
+                        else if ("open".equals(command)) showServerMenu();
+                    }
+                });
+    }
+
+    private void restoreServerBar() {
+        if (serverMenu != null) serverMenu.dismiss();
+        domain.setVisibility(View.VISIBLE);
+    }
+
     private void showServerMenu() {
-        PopupMenu menu = new PopupMenu(this, domain);
-        menu.getMenu().add(R.string.reload).setOnMenuItemClickListener(item -> {
-            navigate(true);
-            return true;
-        });
-        menu.getMenu().add(R.string.change).setOnMenuItemClickListener(item -> {
-            showSetup(false);
-            return true;
-        });
-        menu.show();
+        if (screen != Screen.CRM || web == null || serverMenu != null || isFinishing() || isDestroyed()) return;
+        // Display the configured HTTPS origin, never a string supplied by the page.
+        TextView origin = new TextView(this);
+        origin.setText(server.origin);
+        origin.setPadding(dp(24), dp(22), dp(24), dp(12));
+        origin.setTextSize(17);
+        origin.setTextColor(getColor(R.color.ink));
+        origin.setTextIsSelectable(true);
+        serverMenu = new AlertDialog.Builder(this)
+                .setCustomTitle(origin)
+                .setItems(new CharSequence[]{getString(R.string.reload), getString(R.string.change)},
+                        (dialog, which) -> {
+                            if (which == 0) navigate(true);
+                            else showSetup(false);
+                        })
+                .setNegativeButton(R.string.cancel, null)
+                .setOnDismissListener(dialog -> serverMenu = null)
+                .show();
     }
 
     private void showSetup(boolean failed) {
@@ -206,7 +240,9 @@ public final class MainActivity extends ComponentActivity {
         findViewById(R.id.browser).setVisibility(View.GONE);
         findViewById(R.id.setup).setVisibility(View.VISIBLE);
         ((TextView) findViewById(R.id.title)).setText(failed ? R.string.connection_error : R.string.setup_title);
-        ((TextView) findViewById(R.id.help)).setText(failed ? R.string.connection_help : R.string.setup_help);
+        TextView help = findViewById(R.id.help);
+        if (failed && server != null) help.setText(getString(R.string.connection_help, server.origin));
+        else help.setText(R.string.setup_help);
         findViewById(R.id.label).setVisibility(failed ? View.GONE : View.VISIBLE);
         address.setError(null);
         address.setText(server == null ? "" : server.origin);
@@ -293,6 +329,7 @@ public final class MainActivity extends ComponentActivity {
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, false);
         attachments.register(view, current);
         push.register(view, current);
+        registerServerMenu(view, current);
         view.setWebViewClient(new Client(current));
         view.setWebChromeClient(new WebChromeClient() {
             @Override public void onProgressChanged(WebView source, int value) {
@@ -314,6 +351,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void destroyBrowser() {
+        restoreServerBar();
         push.detach();
         if (web == null) return;
         WebView previous = web;
@@ -342,7 +380,14 @@ public final class MainActivity extends ComponentActivity {
         }
 
         @Override public void onPageStarted(WebView view, String url, Bitmap icon) {
+            // Every new document must explicitly offer its own connection menu first.
+            if (view == web) restoreServerBar();
             if (!allowed.accepts(url)) fail(view);
+        }
+
+        @Override public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {
+            // SPA sign-out, invitation and consent pages need a visible, native origin.
+            if (view == web && !allowed.isWorkspacePage(url)) restoreServerBar();
         }
 
         @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
@@ -355,6 +400,7 @@ public final class MainActivity extends ComponentActivity {
 
         @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
             if (view == web) {
+                restoreServerBar();
                 push.detach();
                 page.removeView(view);
                 web = null;

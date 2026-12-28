@@ -232,9 +232,15 @@ async def test_manager_cannot_view_admin_jobs(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("channel", "visible"),
+    [("in_app", True), ("in_app_only", True), ("push", False), ("web_push", False)],
+)
 async def test_user_sees_only_personal_in_app_notifications(
     client: httpx.AsyncClient,
     owner_auth: dict[str, object],
+    channel: str,
+    visible: bool,
 ) -> None:
     now = datetime.now(UTC)
     workspace_id = _workspace_id(owner_auth)
@@ -248,7 +254,7 @@ async def test_user_sees_only_personal_in_app_notifications(
                 NotificationDelivery(
                     workspace_id=workspace_id,
                     audience=NotificationAudience.employee,
-                    channel="in_app",
+                    channel=channel,
                     recipient_id=owner_id,
                     recipient_address=str(owner_id),
                     subject="Own notification",
@@ -278,7 +284,9 @@ async def test_user_sees_only_personal_in_app_notifications(
     response = await client.get("/api/v1/notifications")
 
     assert response.status_code == 200, response.text
-    assert [item["subject"] for item in response.json()] == ["Own notification"]
+    assert [item["subject"] for item in response.json()] == (
+        ["Own notification"] if visible else []
+    )
 
 
 @pytest.mark.asyncio

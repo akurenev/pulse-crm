@@ -2217,7 +2217,11 @@ async def create_deal(
         entity_type="deal",
         entity_id=deal.id,
         actor_id=context.user_id,
-        payload={"pipeline_id": str(deal.pipeline_id), "stage_id": str(deal.stage_id)},
+        payload={
+            "pipeline_id": str(deal.pipeline_id),
+            "stage_id": str(deal.stage_id),
+            "source_id": str(deal.source_id) if deal.source_id else None,
+        },
     )
     if deal.assignee_id is not None:
         record_domain_event(
@@ -2386,7 +2390,7 @@ async def update_deal(
         actor_id=context.user_id,
         payload={"fields": sorted(payload.model_fields_set - {"expected_version"})},
     )
-    if "assignee_id" in payload.model_fields_set and deal.assignee_id is not None:
+    if deal.assignee_id is not None and deal.assignee_id != previous_assignee_id:
         record_domain_event(
             db,
             workspace_id=context.workspace_id,
@@ -2599,7 +2603,15 @@ async def transition_deal_stage(
         entity_type="deal",
         entity_id=deal.id,
         actor_id=context.user_id,
-        payload={"from_stage_id": str(old_stage_id), "to_stage_id": str(target.id)},
+        # Match rules against the destination at transition time, even when the
+        # deal moves again before the notification worker reads this event.
+        payload={
+            "from_stage_id": str(old_stage_id),
+            "to_stage_id": str(target.id),
+            "pipeline_id": str(target.pipeline_id),
+            "stage_id": str(target.id),
+            "source_id": str(changed.source_id) if changed.source_id else None,
+        },
     )
     await db.commit()
     return await _deal_read(db, changed, context)

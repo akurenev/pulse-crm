@@ -25,6 +25,18 @@ final class Server {
         return uri != null && origin.equals(origin(uri));
     }
 
+    /** Only the authenticated AppShell provides another way to reach connection settings. */
+    boolean isWorkspacePage(String url) {
+        URI uri = httpsUri(url);
+        if (uri == null || !origin.equals(origin(uri))) return false;
+        String path = uri.getRawPath();
+        if (path.length() > 1 && path.endsWith("/")) path = path.substring(0, path.length() - 1);
+        return switch (path) {
+            case "", "/", "/deals", "/contacts", "/tasks", "/mail", "/activity", "/settings" -> true;
+            default -> false;
+        };
+    }
+
     private static String origin(URI uri) {
         int port = uri.getPort();
         return "https://" + uri.getHost().toLowerCase(Locale.ROOT)

@@ -18,7 +18,7 @@
     <string name="change_help">При смене адреса закроется текущая сессия на устройстве. Сохраните черновики перед продолжением.</string>
     <string name="invalid_address">Укажите HTTPS-адрес CRM без пути, логина и параметров.</string>
     <string name="connection_error">CRM недоступна</string>
-    <string name="connection_help">Проверьте интернет и адрес сервера. Для подключения требуется действующий сертификат HTTPS.</string>
+    <string name="connection_help">%1$s\n\nПроверьте интернет и адрес сервера. Для подключения требуется действующий сертификат HTTPS.</string>
     <string name="reload">Обновить страницу</string>
     <string name="close_form">Сохраните изменения и закройте форму в CRM.</string>
     <string name="retry">Повторить</string>

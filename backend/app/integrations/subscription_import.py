@@ -556,7 +556,11 @@ async def import_subscriptions(
                 entity_type="deal",
                 entity_id=deal.id,
                 actor_id=actor_id,
-                payload={"pipeline_id": str(pipeline_id), "stage_id": str(stage_id)},
+                payload={
+                    "pipeline_id": str(pipeline_id),
+                    "stage_id": str(stage_id),
+                    "source_id": str(source.id),
+                },
             )
             record_domain_event(
                 session,

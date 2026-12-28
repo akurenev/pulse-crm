@@ -69,6 +69,8 @@ from app.integrations.models import (
     ScheduledEventMarker,
 )
 from app.integrations.notifications import (
+    EMPLOYEE_RULE_CHANNELS,
+    IN_APP_CHANNELS,
     NotificationConsentError,
     NotificationTemplateError,
     queue_notification,
@@ -78,6 +80,7 @@ from app.integrations.s3 import AttachmentStorage, AttachmentValidationError
 from app.integrations.transports import AsyncIMAPPoller
 from app.integrations.web_push import (
     WebPushDeliverySender,
+    enqueue_rule_push_delivery,
     is_trusted_test_push_delivery,
     mirror_delivered_in_app_notification,
     trusted_personal_mail_push_ids,
@@ -128,8 +131,11 @@ JOB_TASK_DUE_EVENT = "monitor.task.due"
 JOB_TASK_OVERDUE_EVENT = "monitor.task.overdue"
 JOB_DEAL_INACTIVE_EVENT = "monitor.deal.inactive"
 
+EMPLOYEE_DELIVERY_CHANNELS = EMPLOYEE_RULE_CHANNELS | {"web_push", "android_push"}
+
 DIRECT_NOTIFICATION_TARGETS = {
     "lead.created": "deal",
+    "deal.created": "deal",
     "deal.assigned": "deal",
     "deal.stage_changed": "deal",
     "deal.inactive": "deal",
@@ -142,6 +148,7 @@ DIRECT_NOTIFICATION_TARGETS = {
 # before a delayed notification is delivered.
 NOTIFICATION_EVENT_PRESENTATION = {
     "lead.created": ("Новый лид", "Поступил новый лид."),
+    "deal.created": ("Новая сделка", "Создана новая сделка."),
     "deal.assigned": ("Сделка назначена", "Вам назначена сделка."),
     "deal.stage_changed": ("Сделка сменила этап", "Проверьте новый этап сделки."),
     "deal.inactive": (
@@ -926,7 +933,7 @@ class RuntimeHandlers:
                     # Employee identities are internal and verified.  External
                     # addresses cannot be bound safely to a membership until a
                     # per-channel verification model exists.
-                    if rule.channel != "in_app" or address != str(recipient_id):
+                    if rule.channel not in EMPLOYEE_RULE_CHANNELS or address != str(recipient_id):
                         logger.warning(
                             "employee notification rule has an unverified recipient",
                             extra={"rule_id": str(rule.id), "recipient_index": index},
@@ -1016,6 +1023,8 @@ class RuntimeHandlers:
             if delivery.audience is NotificationAudience.employee:
                 await self._deliver_employee_notification_locked(delivery_id, job=job)
                 return
+            if delivery.channel in EMPLOYEE_DELIVERY_CHANNELS:
+                raise ValueError("internal channels cannot deliver to clients")
             if _as_utc(delivery.scheduled_at) > _as_utc(self.now()):
                 raise RuntimeError("notification delivery was claimed before scheduled_at")
             result = await self._send_notification_delivery(delivery)
@@ -1023,7 +1032,6 @@ class RuntimeHandlers:
                 delivery.id,
                 result,
                 workspace_id=delivery.workspace_id,
-                in_app=delivery.channel == "in_app",
             )
         except Exception as exc:
             await self._mark_delivery_failed_if_terminal(delivery_id, job, exc)
@@ -1051,7 +1059,7 @@ class RuntimeHandlers:
     async def _send_notification_delivery(
         self, delivery: NotificationDelivery
     ) -> SendResult:
-        if delivery.channel == "in_app":
+        if delivery.channel in IN_APP_CHANNELS:
             return SendResult(
                 provider_message_id=f"in-app:{delivery.id}",
                 sent_at=self.now(),
@@ -1121,13 +1129,24 @@ class RuntimeHandlers:
                     return
 
                 if delivery.channel != "android_push":
-                    result = await self._send_notification_delivery(delivery)
-                    await self._finalize_delivery(
-                        session,
-                        delivery=delivery,
-                        result=result,
-                        in_app=delivery.channel == "in_app",
-                    )
+                    if delivery.channel == "push":
+                        # Select subscribed devices when the rule is due. Transport
+                        # jobs recheck authorization and retry independently.
+                        now = self.now()
+                        queued = await enqueue_rule_push_delivery(
+                            session, delivery=delivery, now=now
+                        )
+                        if queued is None:
+                            delivery.status = DeliveryStatus.failed
+                            delivery.attempts = max(delivery.attempts, job.attempts)
+                            delivery.last_error = "no active push subscriptions"
+                            return
+                        result = SendResult(
+                            provider_message_id=f"push-queued:{queued.id}", sent_at=now
+                        )
+                    else:
+                        result = await self._send_notification_delivery(delivery)
+                    await self._finalize_delivery(session, delivery=delivery, result=result)
                     return
 
         # Android carries only a safe route and an opaque event tag. Finish
@@ -1135,9 +1154,7 @@ class RuntimeHandlers:
         if self.android_push_sender is None:
             raise RuntimeWiringError("Android push sender is not configured")
         result = await self.android_push_sender(delivery)
-        await self._mark_delivery_sent(
-            delivery.id, result, workspace_id=delivery.workspace_id, in_app=False,
-        )
+        await self._mark_delivery_sent(delivery.id, result, workspace_id=delivery.workspace_id)
 
     @staticmethod
     async def _employee_delivery_is_allowed(
@@ -1149,7 +1166,7 @@ class RuntimeHandlers:
         recipient_id = delivery.recipient_id
         if (
             recipient_id is None
-            or delivery.channel not in {"in_app", "web_push", "android_push"}
+            or delivery.channel not in EMPLOYEE_DELIVERY_CHANNELS
             or delivery.recipient_address != str(recipient_id)
         ):
             return False
@@ -1209,7 +1226,6 @@ class RuntimeHandlers:
         result: SendResult,
         *,
         workspace_id: uuid.UUID,
-        in_app: bool,
     ) -> None:
         async with self.session_factory() as session:
             async with session.begin():
@@ -1227,7 +1243,6 @@ class RuntimeHandlers:
                     session,
                     delivery=delivery,
                     result=result,
-                    in_app=in_app,
                 )
 
     @staticmethod
@@ -1236,14 +1251,13 @@ class RuntimeHandlers:
         *,
         delivery: NotificationDelivery,
         result: SendResult,
-        in_app: bool,
     ) -> None:
         delivery.status = DeliveryStatus.delivered
         delivery.provider_message_id = result.provider_message_id
         delivery.delivered_at = result.sent_at
         delivery.attempts += 1
         delivery.last_error = None
-        if in_app:
+        if delivery.channel in IN_APP_CHANNELS:
             session.add(
                 RealtimeEvent(
                     workspace_id=delivery.workspace_id,

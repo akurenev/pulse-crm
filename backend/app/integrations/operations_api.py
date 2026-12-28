@@ -16,6 +16,7 @@ from app.integrations.models import (
     PurchaseSchedule,
     PurchaseScheduleStatus,
 )
+from app.integrations.notifications import IN_APP_CHANNELS
 from app.models import (
     ActivityEvent,
     BackgroundJob,
@@ -227,7 +228,7 @@ async def list_in_app_notifications(
 ) -> list[InAppNotificationRead]:
     query = sa.select(NotificationDelivery).where(
         NotificationDelivery.workspace_id == context.workspace_id,
-        NotificationDelivery.channel == "in_app",
+        NotificationDelivery.channel.in_(IN_APP_CHANNELS),
         NotificationDelivery.recipient_id == context.user_id,
         NotificationDelivery.status == DeliveryStatus.delivered,
         NotificationDelivery.delivered_at.is_not(None),

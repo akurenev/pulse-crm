@@ -25,6 +25,9 @@ from app.integrations.models import (
 from app.models import DeliveryStatus, OutboxEvent
 
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# The original in_app option includes a push mirror for subscribed devices.
+IN_APP_CHANNELS = frozenset({"in_app", "in_app_only"})
+EMPLOYEE_RULE_CHANNELS = IN_APP_CHANNELS | {"push"}
 
 
 class NotificationConsentError(ValueError):
@@ -120,6 +123,8 @@ async def queue_notification(
         raise PermissionError("notification configuration belongs to another workspace")
     if template.channel != channel or (rule is not None and rule.channel != channel):
         raise ValueError("notification channel does not match its template or rule")
+    if audience is NotificationAudience.client and channel in EMPLOYEE_RULE_CHANNELS:
+        raise ValueError("internal notification channels require a workspace member")
     address = recipient_address.strip()
     if not address or len(address) > 512:
         raise ValueError("invalid notification recipient address")

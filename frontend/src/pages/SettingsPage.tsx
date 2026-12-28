@@ -111,8 +111,31 @@ const demoRules: ApiNotificationRule[] = [
 const defaultNotificationSubjectTemplate = "{event_title}";
 const defaultNotificationBodyTemplate = "{event_summary}";
 
+const notificationChannelLabels: Record<ApiNotificationChannel, string> = {
+  in_app: "В приложении и Push",
+  push: "Push",
+  in_app_only: "Только в приложении",
+  email: "Email",
+  telegram: "Telegram",
+  max: "MAX",
+};
+const notificationChannelsByAudience = {
+  employee: ["in_app", "push", "in_app_only"],
+  client: ["email", "telegram", "max"],
+} as const;
+
+function notificationTemplateName(name: string, channel: ApiNotificationChannel, templates: ApiNotificationTemplate[], current?: ApiNotificationTemplate) {
+  // Templates are unique per name and channel. Switching back must not modify a previous template.
+  const taken = new Set(templates.filter((item) => item.channel === channel && item.id !== current?.id).map((item) => item.name));
+  for (let number = 1; ; number++) {
+    const suffix = number === 1 ? " — шаблон" : ` — шаблон ${number}`;
+    const candidate = name.slice(0, 160 - suffix.length) + suffix;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
 function demoRule(name: string, eventType: string, channel: ApiNotificationChannel, enabled: boolean, audience: "employee" | "client" = "employee"): ApiNotificationRule {
-  return { id: `demo-rule-${eventType}-${channel}`, template_id: `demo-template-${channel}`, name, event_type: eventType, audience, channel, pipeline_id: null, stage_id: null, source_id: null, filters: {}, recipients: [], delay_seconds: 0, require_client_consent: audience === "client", is_enabled: enabled, version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW };
+  return { id: `demo-rule-${eventType}-${channel}`, template_id: `demo-template-${eventType}-${channel}`, name, event_type: eventType, audience, channel, pipeline_id: null, stage_id: null, source_id: null, filters: {}, recipients: [], delay_seconds: 0, require_client_consent: audience === "client", is_enabled: enabled, version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW };
 }
 
 export default function SettingsPage() {
@@ -956,26 +979,27 @@ function NotificationsPanel({ pipelines }: { pipelines: Pipeline[] }) {
       <SettingsHeading title="Правила оповещений" action="Новое правило" actionControls="notification-rule-editor" actionExpanded={showEditor} mobileFab onAction={toggleEditor} />
       <button type="button" className="mobile-fab settings-panel__mobile-add" aria-label="Добавить правило оповещения" aria-controls="notification-rule-editor" aria-expanded={showEditor} hidden={showEditor || editingRule !== null} onClick={toggleEditor}><Plus size={26} aria-hidden="true" /></button>
       {rulesQuery.isError || templatesQuery.isError ? <SettingsNotice tone="error">Не удалось загрузить правила оповещений.</SettingsNotice> : null}
-      {showEditor || editingRule ? <NotificationEditor key={editingRule ? `${editingRule.id}:${editingRule.version}:${templates.find((item) => item.id === editingRule.template_id)?.version ?? 0}` : "new"} rule={editingRule ?? undefined} template={editingRule ? templates.find((item) => item.id === editingRule.template_id) : undefined} pipelines={pipelines} currentUserId={session?.user.id ?? "demo-user"} currentUser={session?.user ?? undefined} onCancel={closeEditor} onCreated={savedRule} onConflict={refreshRuleAfterConflict} /> : null}
+      {showEditor || editingRule ? <NotificationEditor key={editingRule ? `${editingRule.id}:${editingRule.version}:${templates.find((item) => item.id === editingRule.template_id)?.version ?? 0}` : "new"} rule={editingRule ?? undefined} templates={templates} template={editingRule ? templates.find((item) => item.id === editingRule.template_id) : undefined} pipelines={pipelines} currentUserId={session?.user.id ?? "demo-user"} currentUser={session?.user ?? undefined} onCancel={closeEditor} onCreated={savedRule} onConflict={refreshRuleAfterConflict} /> : null}
       {error ? <SettingsNotice tone="error">{error}</SettingsNotice> : null}
       <section className="rules-list" aria-label="Правила оповещений">
-        {rules.map((rule) => <div key={rule.id}><button type="button" className={`rule-toggle${rule.is_enabled ? " is-on" : ""}`} aria-label={`${rule.is_enabled ? "Выключить" : "Включить"} правило ${rule.name}`} aria-pressed={rule.is_enabled} disabled={savingRuleId === rule.id} onClick={() => void toggleRule(rule)}><i /></button><button type="button" aria-label={`Изменить правило ${rule.name}`} onClick={(event) => editRule(rule, event.currentTarget)} style={{ display: "flex", minWidth: 0, flexDirection: "column", background: "transparent", padding: 0, textAlign: "left" }}><strong>{rule.name}</strong><small>{rule.is_enabled ? "Включено" : "Выключено"} · {notificationChannelLabel(rule.channel)}</small></button><ChevronRight size={18} aria-hidden="true" /></div>)}
+        {rules.map((rule) => <div key={rule.id}><button type="button" className={`rule-toggle${rule.is_enabled ? " is-on" : ""}`} aria-label={`${rule.is_enabled ? "Выключить" : "Включить"} правило ${rule.name}`} aria-pressed={rule.is_enabled} disabled={savingRuleId === rule.id} onClick={() => void toggleRule(rule)}><i /></button><button type="button" aria-label={`Изменить правило ${rule.name}`} onClick={(event) => editRule(rule, event.currentTarget)} style={{ display: "flex", minWidth: 0, flexDirection: "column", background: "transparent", padding: 0, textAlign: "left" }}><strong>{rule.name}</strong><small>{rule.is_enabled ? "Включено" : "Выключено"} · {notificationChannelLabels[rule.channel]}</small></button><ChevronRight size={18} aria-hidden="true" /></div>)}
         {!rules.length && !rulesQuery.isLoading ? <SettingsEmpty icon={<ShieldCheck size={22} />} title="Правил пока нет" text="Создайте шаблон и правило из каталога событий." /> : null}
       </section>
     </>
   );
 }
 
-export function NotificationEditor({ rule, template, pipelines, currentUserId, currentUser, availableUsers, onCancel, onCreated, onConflict }: { rule?: ApiNotificationRule; template?: ApiNotificationTemplate; pipelines: Pipeline[]; currentUserId: string; currentUser?: ApiUser; availableUsers?: ApiUser[]; onCancel: () => void; onCreated: (saved: ApiNotificationRule, savedTemplate: ApiNotificationTemplate) => void | Promise<void>; onConflict?: (ruleId: string) => void | Promise<void> }) {
+export function NotificationEditor({ rule, template, templates = [], pipelines, currentUserId, currentUser, availableUsers, onCancel, onCreated, onConflict }: { rule?: ApiNotificationRule; template?: ApiNotificationTemplate; templates?: ApiNotificationTemplate[]; pipelines: Pipeline[]; currentUserId: string; currentUser?: ApiUser; availableUsers?: ApiUser[]; onCancel: () => void; onCreated: (saved: ApiNotificationRule, savedTemplate: ApiNotificationTemplate) => void | Promise<void>; onConflict?: (ruleId: string) => void | Promise<void> }) {
   const editing = Boolean(rule);
   const initialRecipient = rule?.recipients[0] ?? {};
   const initialRecipientId = typeof initialRecipient.recipient_id === "string" ? initialRecipient.recipient_id : "";
   const initialAddress = typeof initialRecipient.address === "string" ? initialRecipient.address : "";
   const initialContactId = typeof initialRecipient.contact_id === "string" ? initialRecipient.contact_id : "";
   const [audience, setAudience] = useState<"employee" | "client">(rule?.audience ?? "employee");
+  const [eventType, setEventType] = useState(rule?.event_type ?? "lead.created");
   const [channel, setChannel] = useState<ApiNotificationChannel>(rule?.channel ?? "in_app");
   const [employeeRecipientId, setEmployeeRecipientId] = useState(initialRecipientId || currentUserId);
-  const [recipientAddress, setRecipientAddress] = useState(initialAddress);
+  const [recipientAddress, setRecipientAddress] = useState(rule?.audience === "client" ? initialAddress : "");
   const [contactId, setContactId] = useState(initialContactId);
   const [pipelineId, setPipelineId] = useState(rule?.pipeline_id ?? "");
   const [stageId, setStageId] = useState(rule?.stage_id ?? "");
@@ -993,22 +1017,22 @@ export function NotificationEditor({ rule, template, pipelines, currentUserId, c
   const selectedPipeline = pipelines.find((pipeline) => pipeline.id === pipelineId);
   const clientRequiresReapproval = audience === "client" && (!rule || rule.audience !== "client" || rule.channel !== channel || initialContactId !== contactId || initialAddress !== recipientAddress.trim());
 
-  useEffect(() => {
-    if (!pipelineId || selectedPipeline) return;
-    setPipelineId("");
-    setStageId("");
-  }, [pipelineId, selectedPipeline]);
-
-  useEffect(() => {
-    if (!stageId || selectedPipeline?.stages.some((stage) => stage.id === stageId)) return;
-    setStageId("");
-  }, [selectedPipeline, stageId]);
+  // Never silently widen an existing notification to all pipelines while routing data loads.
+  const missingPipeline = Boolean(pipelineId && !selectedPipeline);
+  const missingStage = Boolean(stageId && !selectedPipeline?.stages.some((stage) => stage.id === stageId));
 
   function changeAudience(value: "employee" | "client") {
     setAudience(value);
     setEnabled(value === "employee");
-    if (value === "employee") setChannel("in_app");
-    else if (channel === "in_app") setChannel("email");
+    setChannel(notificationChannelsByAudience[value][0]);
+  }
+
+  function changeChannel(value: ApiNotificationChannel) {
+    setChannel(value);
+    if (value === "email") {
+      const contact = clientContacts.find((item) => item.id === contactId);
+      if (contact?.email) setRecipientAddress(contact.email);
+    }
   }
 
   function changeContact(value: string) {
@@ -1029,6 +1053,7 @@ export function NotificationEditor({ rule, template, pipelines, currentUserId, c
     setSaving(true);
     setError("");
     try {
+      if (missingPipeline || missingStage) throw new Error("Проверьте выбранную воронку и этап перед сохранением.");
       const address = audience === "employee" ? employeeRecipientId : recipientAddress.trim();
       if (audience === "employee" && !address) throw new Error("Выберите сотрудника для оповещения.");
       let recipient: Record<string, string> = audience === "employee"
@@ -1051,7 +1076,7 @@ export function NotificationEditor({ rule, template, pipelines, currentUserId, c
       }
       const body = String(data.get("body")).trim();
       if (rule && !template) throw new Error("Шаблон правила ещё не загружен. Обновите страницу и повторите.");
-      const templateName = `${name} — шаблон`;
+      const templateName = notificationTemplateName(name, channel, templates, template);
       const subjectTemplate = channel === "email" ? "Событие в Pulse CRM" : defaultNotificationSubjectTemplate;
       let savedTemplate: ApiNotificationTemplate;
       if (remoteEnabled) {
@@ -1066,17 +1091,17 @@ export function NotificationEditor({ rule, template, pipelines, currentUserId, c
       } else if (rule && template && template.channel === channel) {
         savedTemplate = { ...template, name: templateName, body_template: body, subject_template: subjectTemplate, version: template.version + 1, updated_at: new Date().toISOString() };
       } else {
-        savedTemplate = demoTemplate(templateName, channel, body);
+        savedTemplate = { ...demoTemplate(templateName, channel, body), subject_template: subjectTemplate };
       }
       const nextEnabled = audience === "client" ? (rule?.audience === "client" && !recipientChanged ? rule.is_enabled : false) : enabled;
-      const payload = { template_id: savedTemplate.id, name, event_type: String(data.get("event_type")), audience, channel, pipeline_id: pipelineId || null, stage_id: pipelineId && stageId ? stageId : null, source_id: null, filters: rule?.filters ?? {}, recipients: [recipient], delay_seconds: Math.max(0, Number(data.get("delay_minutes")) || 0) * 60, require_client_consent: true, is_enabled: nextEnabled };
+      const payload = { template_id: savedTemplate.id, name, event_type: eventType, audience, channel, pipeline_id: pipelineId || null, stage_id: pipelineId && stageId ? stageId : null, source_id: rule?.source_id ?? null, filters: rule?.filters ?? {}, recipients: [recipient], delay_seconds: Math.max(0, Number(data.get("delay_minutes")) || 0) * 60, require_client_consent: true, is_enabled: nextEnabled };
       const saved = remoteEnabled
         ? rule
           ? await api.patch<ApiNotificationRule>(`/admin/integrations/notification-rules/${rule.id}`, { expected_version: rule.version, ...payload })
           : await api.post<ApiNotificationRule>("/admin/integrations/notification-rules", payload)
         : rule
           ? { ...rule, ...payload, version: rule.version + 1, updated_at: new Date().toISOString() }
-          : { ...demoRule(payload.name, payload.event_type, channel, payload.is_enabled, audience), template_id: savedTemplate.id, pipeline_id: payload.pipeline_id, stage_id: payload.stage_id, recipients: payload.recipients, delay_seconds: payload.delay_seconds };
+          : { ...demoRule(payload.name, payload.event_type, channel, payload.is_enabled, audience), id: crypto.randomUUID(), template_id: savedTemplate.id, pipeline_id: payload.pipeline_id, stage_id: payload.stage_id, recipients: payload.recipients, delay_seconds: payload.delay_seconds };
       await onCreated(saved, savedTemplate);
     } catch (reason) {
       if (rule && reason instanceof ApiError && reason.status === 409) await onConflict?.(rule.id);
@@ -1090,20 +1115,44 @@ export function NotificationEditor({ rule, template, pipelines, currentUserId, c
       <form onSubmit={(event) => void submit(event)}>
         <div className="settings-form-grid">
           <label className="field"><span>Название правила</span><input name="name" required maxLength={160} placeholder="Новый лид — владельцу" defaultValue={rule?.name ?? ""} /></label>
-          <label className="field"><span>Событие</span><select name="event_type" defaultValue={rule?.event_type ?? "lead.created"}>{notificationEvents.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
+          <label className="field"><span>Событие</span><select name="event_type" value={eventType} onChange={(event) => setEventType(event.target.value)}>{notificationEvents.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
           <label className="field"><span>Получатель</span><select name="audience" value={audience} onChange={(event) => changeAudience(event.target.value as "employee" | "client")}><option value="employee">Сотрудник</option><option value="client">Клиент с согласием</option></select></label>
-          <label className="field"><span>Канал</span><select name="channel" value={channel} onChange={(event) => { const next = event.target.value as ApiNotificationChannel; setChannel(next); if (audience === "client" && next === "email") { const contact = clientContacts.find((item) => item.id === contactId); if (contact?.email) setRecipientAddress(contact.email); } }}><option value="in_app" disabled={audience === "client"}>В приложении</option>{audience === "client" ? <><option value="email">Email</option><option value="telegram">Telegram</option><option value="max">MAX</option></> : null}</select></label>
+          <label className="field">
+            <span>Канал</span>
+            <select name="channel" value={channel} onChange={(event) => changeChannel(event.target.value as ApiNotificationChannel)}>
+              {notificationChannelsByAudience[audience].map((value) => <option key={value} value={value}>{notificationChannelLabels[value]}</option>)}
+            </select>
+          </label>
           {audience === "client" ? <label className="field"><span>Клиент</span><select aria-label="Клиент" name="contact_id" value={contactId} onChange={(event) => changeContact(event.target.value)} required><option value="">Выберите контакт</option>{clientContacts.map((contact) => <option key={contact.id} value={contact.id}>{contact.name}</option>)}</select></label> : null}
           {audience === "employee" ? <label className="field"><span>Сотрудник</span><select name="employee_recipient_id" value={employeeRecipientId} onChange={(event) => setEmployeeRecipientId(event.target.value)} required>{employeeRecipients.map((user) => <option key={user.id} value={user.id}>{user.full_name || user.email}</option>)}</select></label> : <label className="field"><span>{channel === "email" ? "Email" : "ID чата получателя"}</span><input name="recipient" value={recipientAddress} onChange={(event) => setRecipientAddress(event.target.value)} required placeholder={channel === "email" ? "client@example.com" : "ID чата получателя"} /></label>}
           <label className="field"><span>Задержка, минут</span><input name="delay_minutes" type="number" min="0" max="525600" defaultValue={Math.floor((rule?.delay_seconds ?? 0) / 60)} /></label>
-          <label className="field"><span>Воронка</span><select name="pipeline_id" value={pipelineId} onChange={(event) => changePipelineFilter(event.target.value)}><option value="">Все воронки</option>{pipelines.map((pipeline) => <option key={pipeline.id} value={pipeline.id}>{pipeline.name}</option>)}</select></label>
-          <label className="field"><span>Этап</span><select name="stage_id" value={stageId} disabled={!selectedPipeline} onChange={(event) => setStageId(event.target.value)}><option value="">Все этапы</option>{selectedPipeline?.stages.map((stage) => <option key={stage.id} value={stage.id}>{stage.name}</option>)}</select></label>
+          <label className="field"><span>Воронка</span><select name="pipeline_id" value={pipelineId} onChange={(event) => changePipelineFilter(event.target.value)}>
+            <option value="">Все воронки</option>
+            {missingPipeline && <option value={pipelineId} disabled>Воронка недоступна</option>}
+            {pipelines.map((pipeline) => <option key={pipeline.id} value={pipeline.id}>{pipeline.name}</option>)}
+          </select></label>
+          <label className="field"><span>Этап</span><select name="stage_id" value={stageId} disabled={!selectedPipeline} onChange={(event) => setStageId(event.target.value)}>
+            <option value="">Все этапы</option>
+            {missingStage && <option value={stageId} disabled>Этап недоступен</option>}
+            {selectedPipeline?.stages.map((stage) => <option key={stage.id} value={stage.id}>{stage.name}</option>)}
+          </select></label>
         </div>
+        {eventType === "deal.stage_changed" && <p className="settings-form-help">Выберите этап, на который переходит сделка, или оставьте все этапы.</p>}
         {clientRequiresReapproval ? <><label className="field"><span>Основание согласия</span><textarea name="consent_evidence" required rows={2} placeholder="Например: checkbox формы заказа, 28.08.2026" /></label><div className="settings-checks"><label><input name="consent_confirmed" type="checkbox" required /> Подтверждаю, что согласие клиента получено и зафиксировано</label></div></> : null}
         <label className="field"><span>Текст шаблона</span><textarea name="body" required rows={3} defaultValue={template?.body_template ?? defaultNotificationBodyTemplate} /></label>
-        <p className="settings-form-help">Для понятного push оставьте <code>{"{event_summary}"}</code>: он подставит описание выбранного события. Заголовок push показывает его название.</p>
+        <p className="settings-form-help">
+          Вместо <code>{defaultNotificationBodyTemplate}</code> CRM подставит краткое описание события.
+          {(channel === "push" || channel === "in_app") && " В PWA виден текст шаблона. Приложение Android показывает общее уведомление."}
+        </p>
         <div className="settings-checks"><label><input name="is_enabled" type="checkbox" checked={enabled} disabled={audience === "client"} onChange={(event) => setEnabled(event.target.checked)} /> Включить сразу</label></div>
-        <p className="settings-form-help">{audience === "employee" ? "Выбранный сотрудник получит внутреннее уведомление в Pulse CRM. Значение — конкретный пользователь, а не технический адрес." : clientRequiresReapproval ? "После изменения канала или получателя правило сохранится выключенным. Проверьте адрес и согласие, затем включите его в списке." : "Имя, текст и фильтры можно менять без отключения уже проверенного клиентского правила."}</p>
+        <p className="settings-form-help" aria-live="polite">
+          {audience === "employee" ? <>
+            {channel === "in_app_only" && "Уведомление появится только в колокольчике CRM."}
+            {channel === "in_app" && "Уведомление появится в колокольчике CRM и придёт на устройства с включёнными push-уведомлениями."}
+            {channel === "push" && "Push придёт только на устройства, где сотрудник включил уведомления в PWA или приложении Android."}
+            {" "}Сотруднику нужен доступ к карточке.
+          </> : clientRequiresReapproval ? "После изменения канала или получателя правило сохранится выключенным. Проверьте адрес и согласие, затем включите его в списке." : "Имя, текст и фильтры можно менять без отключения уже проверенного клиентского правила."}
+        </p>
         {contactsQuery.isError ? <p className="form-error" role="alert">Не удалось загрузить контакты для согласия.</p> : null}
         {assignees.isError ? <p className="form-error" role="alert">Не удалось загрузить полный список сотрудников. Доступен только текущий пользователь.</p> : null}
         {error ? <p className="form-error" role="alert">{error}</p> : null}
@@ -1496,7 +1545,6 @@ function StatusPill({ status }: { status: string }) {
 }
 
 function channelLabel(kind: ApiChannelKind): string { return { email: "IMAP/SMTP", telegram: "Telegram Bot API", max: "MAX Bot API" }[kind]; }
-function notificationChannelLabel(channel: ApiNotificationChannel): string { return { in_app: "в приложении", email: "email", telegram: "Telegram", max: "MAX" }[channel]; }
 function routeLabel(pipelineId: string | null, stageId: string | null, pipelines: Pipeline[]): string {
   const pipeline = pipelines.find((item) => item.id === pipelineId);
   const stage = pipeline?.stages.find((item) => item.id === stageId);
@@ -1548,5 +1596,5 @@ function countSummary(counts: Record<string, number>): string { const total = Ob
 function importEntityLabel(entityType: string | null): string { return importEntities.find(([value]) => value === entityType)?.[1] ?? entityType ?? "Все сущности"; }
 function fieldTypeLabel(fieldType: ApiCustomFieldType): string { return { text: "Текст", number: "Число", date: "Дата", boolean: "Флаг", select: "Список" }[fieldType]; }
 
-const notificationEvents: [string, string][] = [["lead.created", "Новый лид"], ["deal.assigned", "Назначение сделки"], ["message.inbound.received", "Новое входящее сообщение"], ["task.due_soon", "Приближается срок задачи"], ["task.overdue", "Задача просрочена"], ["deal.inactive", "Нет активности в сделке"], ["purchase.due_soon", "Приближается следующая покупка"], ["deal.stage_changed", "Изменение этапа сделки"]];
+const notificationEvents: [string, string][] = [["lead.created", "Новый лид"], ["deal.created", "Создание сделки"], ["deal.assigned", "Назначение сделки"], ["message.inbound.received", "Новое входящее сообщение"], ["task.due_soon", "Приближается срок задачи"], ["task.overdue", "Задача просрочена"], ["deal.inactive", "Нет активности в сделке"], ["purchase.due_soon", "Приближается следующая покупка"], ["deal.stage_changed", "Изменение этапа сделки"]];
 const importEntities: [string, string][] = [["all", "Все сущности по порядку"], ["pipelines", "1. Воронки"], ["stages", "2. Этапы"], ["users", "3. Пользователи"], ["custom_fields", "4. Пользовательские поля"], ["companies", "5. Компании"], ["contacts", "6. Контакты"], ["deals", "7. Сделки"], ["tasks", "8. Открытые задачи"], ["notes", "9. Обычные заметки"]];

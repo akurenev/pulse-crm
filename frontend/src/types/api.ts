@@ -279,7 +279,7 @@ export interface ApiWebhookEndpointCreated extends ApiWebhookEndpoint {
 }
 
 export type ApiNotificationAudience = "employee" | "client";
-export type ApiNotificationChannel = "in_app" | "email" | "telegram" | "max";
+export type ApiNotificationChannel = "in_app" | "push" | "in_app_only" | "email" | "telegram" | "max";
 
 export interface ApiNotificationTemplate {
   id: string;

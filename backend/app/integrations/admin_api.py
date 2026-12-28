@@ -37,6 +37,7 @@ from app.integrations.models import (
     NotificationTemplate,
     WebhookEndpoint,
 )
+from app.integrations.notifications import EMPLOYEE_RULE_CHANNELS
 from app.integrations.s3 import AttachmentStorage
 from app.integrations.secrets import SecretCipher
 from app.models import BackgroundJob, Membership, Pipeline, Source, Stage, User
@@ -44,10 +45,11 @@ from app.security import CurrentAdmin
 from app.services.events import record_audit_event, record_domain_event
 
 router = APIRouter(prefix="/admin/integrations", tags=["integration-settings"])
-ALLOWED_NOTIFICATION_CHANNELS = frozenset({"in_app", "email", "telegram", "max"})
+ALLOWED_NOTIFICATION_CHANNELS = EMPLOYEE_RULE_CHANNELS | {"email", "telegram", "max"}
 ALLOWED_NOTIFICATION_EVENTS = frozenset(
     {
         "lead.created",
+        "deal.created",
         "deal.assigned",
         "message.inbound.received",
         "task.due_soon",
@@ -316,8 +318,8 @@ class NotificationRuleCreate(BaseModel):
             raise ValueError("unsupported notification event")
         if self.channel not in ALLOWED_NOTIFICATION_CHANNELS:
             raise ValueError("unsupported notification channel")
-        if self.audience is NotificationAudience.client and self.channel == "in_app":
-            raise ValueError("clients cannot receive in-app notifications")
+        if self.audience is NotificationAudience.client and self.channel in EMPLOYEE_RULE_CHANNELS:
+            raise ValueError("clients cannot receive in-app or push notifications")
         if self.audience is NotificationAudience.client and not self.require_client_consent:
             raise ValueError("client notifications always require consent")
         return self
@@ -1172,10 +1174,10 @@ async def _validate_rule(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="event")
     if channel not in ALLOWED_NOTIFICATION_CHANNELS:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="channel")
-    if audience is NotificationAudience.client and channel == "in_app":
+    if audience is NotificationAudience.client and channel in EMPLOYEE_RULE_CHANNELS:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="clients cannot receive in-app notifications",
+            detail="clients cannot receive in-app or push notifications",
         )
     if audience is NotificationAudience.client and not require_client_consent:
         raise HTTPException(
@@ -1183,10 +1185,10 @@ async def _validate_rule(
             detail="client notifications always require consent",
         )
     if audience is NotificationAudience.employee:
-        if channel != "in_app":
+        if channel not in EMPLOYEE_RULE_CHANNELS:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="employee notifications support only the in-app channel",
+                detail="employee notifications support only the in-app channel, push or both",
             )
         if not recipients:
             raise HTTPException(
@@ -1209,7 +1211,7 @@ async def _validate_rule(
             if address != str(recipient_id):
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="in-app employee address must match recipient_id",
+                    detail="employee address must match recipient_id",
                 )
             recipient_ids.append(recipient_id)
         active_member_ids = set(

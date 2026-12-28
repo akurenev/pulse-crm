@@ -39,4 +39,20 @@ public class ServerTest {
         assertEquals("_archive_document.txt", Server.filename("../archive\\document.txt"));
         assertEquals("attachment", Server.filename("..."));
     }
+
+    @Test public void onlyWorkspacePagesCanReplaceNativeAddressBar() {
+        Server crm = Server.parse("https://crm.example.com");
+        for (String path : new String[]{"", "/", "/mail", "/deals?deal=demo", "/tasks?task=demo",
+                "/contacts/", "/settings", "/activity"}) {
+            assertTrue(path, crm.isWorkspacePage(crm.origin + path));
+        }
+        for (String path : new String[]{"/login", "/login?from=/mail", "/mcp/consent",
+                "/accept-invitation", "/api/v1/auth/me", "/mail/../login", "/mail%2Flogin"}) {
+            assertFalse(path, crm.isWorkspacePage(crm.origin + path));
+        }
+        assertFalse(crm.isWorkspacePage(null));
+        assertFalse(crm.isWorkspacePage("https://crm.example.org/mail"));
+        assertFalse(crm.isWorkspacePage("https://crm.example.com:8443/mail"));
+        assertFalse(crm.isWorkspacePage("http://crm.example.com/mail"));
+    }
 }

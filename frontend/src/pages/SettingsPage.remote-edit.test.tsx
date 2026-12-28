@@ -149,4 +149,40 @@ describe("Settings remote editors", () => {
       expect.objectContaining({ expected_version: 6, template_id: "template-1" }),
     ]);
   });
+
+  it("switches an existing rule to Push without overwriting another template or dropping filters", async () => {
+    const user = userEvent.setup();
+    const onSaved = vi.fn();
+    const template: ApiNotificationTemplate = {
+      id: "template-1", name: "Сделка — шаблон", channel: "in_app",
+      subject_template: "{event_title}", body_template: "{event_summary}",
+      is_active: true, version: 2, created_at: "2026-01-01T10:00:00Z", updated_at: "2026-01-01T10:00:00Z",
+    };
+    const other: ApiNotificationTemplate = { ...template, id: "prior", channel: "push" };
+    const rule: ApiNotificationRule = {
+      id: "rule-1", template_id: template.id, name: "Сделка", event_type: "deal.assigned",
+      audience: "employee", channel: "in_app", pipeline_id: "pipeline-1",
+      stage_id: "stage-1", source_id: "source-1", filters: { kind: "test" },
+      recipients: [{ address: "employee-1", recipient_id: "employee-1" }],
+      delay_seconds: 180, require_client_consent: true, is_enabled: false,
+      version: 6, created_at: template.created_at, updated_at: template.updated_at,
+    };
+    postMock.mockImplementation((_path, data) => Promise.resolve({ ...template, ...data, id: "new" }));
+    patchMock.mockImplementation((_path, data) => Promise.resolve({ ...rule, ...data, version: 7 }));
+    const editor = <NotificationEditor rule={rule} template={template} templates={[template, other]} pipelines={pipelines}
+      currentUserId="owner-1" availableUsers={users} onCancel={vi.fn()} onCreated={onSaved} />;
+    renderEditor(editor);
+    await user.selectOptions(screen.getByLabelText("Канал"), "push");
+    await user.click(screen.getByRole("button", { name: "Сохранить правило" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+    expect(postMock).toHaveBeenCalledWith("/admin/integrations/notification-templates", expect.objectContaining({
+      name: "Сделка — шаблон 2", channel: "push", body_template: "{event_summary}",
+    }));
+    expect(patchMock).toHaveBeenCalledTimes(1);
+    expect(patchMock).toHaveBeenCalledWith("/admin/integrations/notification-rules/rule-1", expect.objectContaining({
+      channel: "push", expected_version: 6, template_id: "new", event_type: rule.event_type,
+      pipeline_id: rule.pipeline_id, stage_id: rule.stage_id, source_id: rule.source_id,
+      recipients: rule.recipients, filters: rule.filters, delay_seconds: 180, is_enabled: false,
+    }));
+  });
 });
