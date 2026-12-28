@@ -232,7 +232,10 @@ class AndroidPushSender:
         # OAuth may have taken several seconds. Check session revocation/expiry
         # again immediately before dispatch. No DB connection spans an HTTP call.
         async with self._sessions() as db:
-            rows = (await db.execute(active_devices(workspace, user, datetime.now(UTC)))).all()
+            result_rows = await db.execute(active_devices(workspace, user, datetime.now(UTC)))
+            rows: list[tuple[Device, Session]] = [
+                (row.AndroidPushSubscription, row.Session) for row in result_rows
+            ]
         url = f"https://fcm.googleapis.com/v1/projects/{self.firebase.project_id}/messages:send"
 
         async def send_one(device: Device, session: Session) -> str:

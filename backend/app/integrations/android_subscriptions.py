@@ -6,6 +6,7 @@ import hashlib
 import json
 import uuid
 from datetime import UTC, datetime
+from typing import Any, cast
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -27,8 +28,10 @@ def _aad(session: Session, digest: str) -> bytes:
 
 def active_devices(
     workspace_id: uuid.UUID, user_id: uuid.UUID, now: datetime
-) -> sa.Select[tuple[Device, Session]]:
-    return (
+) -> sa.Select[Any]:
+    # SQLAlchemy 2.0 and 2.1 use different generics for multi-entity selects.
+    return cast(
+        sa.Select[Any],
         sa.select(Device, Session)
         .join(Session, Session.id == Device.session_id)
         .join(User, User.id == Session.user_id)
@@ -45,7 +48,7 @@ def active_devices(
             Session.user_id == user_id,
             Session.revoked_at.is_(None),
             Session.expires_at > now,
-        )
+        ),
     )
 
 
