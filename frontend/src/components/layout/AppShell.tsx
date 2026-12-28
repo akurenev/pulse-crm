@@ -1,3 +1,4 @@
+import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -12,10 +13,12 @@ import {
   Mail,
   Menu,
   Settings,
+  Smartphone,
   Users,
+  X,
 } from "lucide-react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent } from "react";
 
 import { users } from "../../data/demo";
 import { api, remoteEnabled } from "../../lib/api";
@@ -28,6 +31,8 @@ import { BrandMark } from "../BrandMark";
 import { PushNotificationSettings } from "../PushNotificationSettings";
 import { AndroidPushSettings } from "../AndroidPushSettings";
 import { useAndroidPush, type AndroidPushControl } from "../useAndroidPush";
+
+const AndroidRelease = lazy(() => import("../AndroidRelease"));
 
 const navigation = [
   { to: "/", label: "Главная", icon: Home, end: true },
@@ -304,18 +309,38 @@ function useRealtimeRefresh(refreshSession: (options?: { failClosed?: boolean })
 }
 
 function UserMenu({ user, email, onLogout }: { user: UserSummary; email: string; onLogout: () => Promise<void> }) {
+  const [showAndroid, setShowAndroid] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
   return (
-    <DropdownMenu.Root>
-      <DropdownMenu.Trigger className="user-menu__trigger" aria-label={`Аккаунт ${user.name}`}>
-        <Avatar user={user} size="lg" />
-      </DropdownMenu.Trigger>
-      <DropdownMenu.Portal>
-        <DropdownMenu.Content className="user-menu" align="end" sideOffset={8}>
-          <div className="user-menu__identity"><strong>{user.name}</strong><small>{email}</small></div>
-          <DropdownMenu.Separator />
-          <DropdownMenu.Item onSelect={() => void onLogout()}><LogOut size={16} /> Выйти</DropdownMenu.Item>
-        </DropdownMenu.Content>
-      </DropdownMenu.Portal>
-    </DropdownMenu.Root>
+    <Dialog.Root open={showAndroid} onOpenChange={setShowAndroid}>
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger ref={trigger} className="user-menu__trigger" aria-label={`Аккаунт ${user.name}`}>
+          <Avatar user={user} size="lg" />
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content className="user-menu" align="end" sideOffset={8}
+            onCloseAutoFocus={(event) => { if (showAndroid) event.preventDefault(); }}>
+            <div className="user-menu__identity"><strong>{user.name}</strong><small>{email}</small></div>
+            <DropdownMenu.Separator />
+            <DropdownMenu.Item onSelect={() => setShowAndroid(true)}><Smartphone size={16} /> Приложение для Android</DropdownMenu.Item>
+            <DropdownMenu.Item onSelect={() => void onLogout()}><LogOut size={16} /> Выйти</DropdownMenu.Item>
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
+      <Dialog.Portal>
+        <Dialog.Overlay className="dialog-overlay" />
+        <Dialog.Content className="dialog-content android-dialog"
+          onCloseAutoFocus={(event) => { event.preventDefault(); trigger.current?.focus(); }}>
+          <header className="dialog-header">
+            <div>
+              <Dialog.Title>Приложение для Android</Dialog.Title>
+              <Dialog.Description>Установка и обновление Pulse CRM</Dialog.Description>
+            </div>
+            <Dialog.Close className="icon-button" aria-label="Закрыть"><X size={20} /></Dialog.Close>
+          </header>
+          <Suspense fallback={<p role="status">Загружаем данные…</p>}><AndroidRelease /></Suspense>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

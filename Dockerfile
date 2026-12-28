@@ -41,6 +41,12 @@ ENV PYTHONUNBUFFERED=1 \
     PULSE_STATIC_DIR=/app/backend/static \
     PORT=8000
 
+# Validate APK signatures and read Android manifests at publication time.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends apksigner aapt \
+    && rm -rf /var/lib/apt/lists/* \
+    && apksigner version && aapt version
+
 RUN groupadd --system pulse \
     && useradd --system --gid pulse --home-dir /app pulse
 

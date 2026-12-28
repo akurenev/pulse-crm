@@ -196,6 +196,9 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def request_context(request: Request, call_next):  # type: ignore[no-untyped-def]
         request_id = request.headers.get("x-request-id", "")[:128] or str(uuid.uuid4())
+        # A QR link grants a download, so redact even malformed and expired paths.
+        apk_download = request.url.path.startswith("/api/v1/android/download/")
+        log_path = "/api/v1/android/download/[redacted]" if apk_download else request.url.path
         started = time.perf_counter()
         try:
             response = await call_next(request)
@@ -205,7 +208,7 @@ def create_app() -> FastAPI:
                 extra={
                     "request_id": request_id,
                     "method": request.method,
-                    "path": request.url.path,
+                    "path": log_path,
                 },
             )
             raise
@@ -220,12 +223,15 @@ def create_app() -> FastAPI:
             # must not be retained by browsers or intermediary caches.
             response.headers["Cache-Control"] = "no-store"
             response.headers["Pragma"] = "no-cache"
+        if apk_download:
+            response.headers["Cache-Control"] = "private, no-store"
+            response.headers["Referrer-Policy"] = "no-referrer"
         logging.getLogger("pulse.requests").info(
             "request",
             extra={
                 "request_id": request_id,
                 "method": request.method,
-                "path": request.url.path,
+                "path": log_path,
                 "status_code": response.status_code,
                 "duration_ms": duration_ms,
             },

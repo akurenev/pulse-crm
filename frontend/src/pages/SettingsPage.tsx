@@ -23,6 +23,7 @@ import {
   RotateCcw,
   Settings2,
   ShieldCheck,
+  Smartphone,
   Trash2,
   Upload,
   UserPlus,
@@ -32,6 +33,7 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 
+import AndroidRelease from "../components/AndroidRelease";
 import { Button } from "../components/Button";
 import { contacts as demoContacts } from "../data/demo";
 import { ApiError, api, remoteEnabled } from "../lib/api";
@@ -126,6 +128,7 @@ export default function SettingsPage() {
           <Tabs.Trigger value="integrations"><Plug size={18} /> Интеграции</Tabs.Trigger>
           <Tabs.Trigger value="notifications"><ShieldCheck size={18} /> Оповещения</Tabs.Trigger>
           <Tabs.Trigger value="import"><Database size={18} /> Импорт</Tabs.Trigger>
+          <Tabs.Trigger value="android"><Smartphone size={18} /> Android</Tabs.Trigger>
         </Tabs.List>
         <div className="settings-content">
           <Tabs.Content value="pipelines"><PipelinesPanel currentPipeline={pipeline} dealsCount={deals.length} /></Tabs.Content>
@@ -138,6 +141,10 @@ export default function SettingsPage() {
           </Tabs.Content>
           <Tabs.Content value="notifications"><NotificationsPanel pipelines={pipelines} /></Tabs.Content>
           <Tabs.Content value="import"><ImportPanel /></Tabs.Content>
+          <Tabs.Content value="android">
+            <SettingsHeading title="Приложение для Android" description="Сотрудники найдут актуальный APK в меню аккаунта." />
+            <section className="settings-section android-section"><AndroidRelease /></section>
+          </Tabs.Content>
         </div>
       </Tabs.Root>
     </div>
