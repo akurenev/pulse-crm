@@ -458,7 +458,8 @@ async def run(files: dict[str, bytes], live: bool) -> dict[str, Any]:
         check(request.url.path == "/subscriptions", "unexpected MAX request")
         return httpx.Response(200, json={"subscriptions": []})
 
-    check(str(engine.url) == DATABASE, "refusing external database")
+    # SQLAlchemy 2.1 percent-encodes the colons in :memory: when rendering a URL.
+    check(engine.url == sa.engine.make_url(DATABASE), "refusing external database")
     async with engine.begin() as db:
         await db.run_sync(Base.metadata.create_all)
     try:
