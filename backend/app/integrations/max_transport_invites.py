@@ -101,9 +101,9 @@ async def bot_links(db: AsyncSession, context: CurrentUser) -> dict[UUID, dict[s
             )
         )
     return {
-        cid: {"name": name, "url": url}
-        for cid, name, username in await db.execute(stmt)
-        if (url := _bot_url(username))
+        row.id: {"name": row.name, "url": url}
+        for row in await db.execute(stmt)
+        if (url := _bot_url(row.username))
     }
 
 
@@ -137,7 +137,7 @@ async def invite_channels(
 ) -> list[dict[str, Any]]:
     deal = await ensure_deal_access(db, context, deal_id)
     rows = await db.execute(_channels(context.workspace_id, deal))
-    return [{"id": cid, "name": name} for cid, name, username in rows if _bot_url(username)]
+    return [{"id": row.id, "name": row.name} for row in rows if _bot_url(row.username)]
 
 
 @router.post("")
