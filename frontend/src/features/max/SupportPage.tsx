@@ -5,9 +5,11 @@ import { Link, useSearchParams } from "react-router-dom";
 import { Button } from "../../components/Button";
 import { safeEntityId } from "../../lib/deep-links";
 import { useAuth } from "../../state/auth-store";
-import { change, errorText, priorities, queryPath, statuses, time, useAction, useMax, usePages, useQueues, useSearchValue, type Ticket, type Topic } from "./model";
+import { change, errorText, priorities, queryPath, statuses, time, useAction, useMax, usePages, useQueues, useSearchValue, useSummary, type Ticket, type Topic } from "./model";
 import { DealPicker, Modal, Routing } from "./Routing";
+import { AnalyticsLink, SupportAnalytics } from "./SupportAnalytics";
 import { Thread } from "./Thread";
+import { UnreadBadge, UnreadFilter } from "./Unread";
 
 const filters = { open: "Открытые", unassigned: "Без исполнителя", mine: "Мои", waiting: "Ждём клиента", resolved: "Решённые", closed: "Закрытые" };
 type Editor = "resolve" | "close" | "deal" | "assign" | "title";
@@ -185,18 +187,24 @@ function QueueList({ open }: { open: (id: string) => void }) {
   const now = useNow();
   const action = useAction();
   const q = useSearchValue(search);
-  const scope = ["mine", "unassigned"].includes(tab) ? tab : "";
+  const summary = useSummary();
+  const unread = tab === "unread";
+  const scope = ["mine", "unassigned", "unread"].includes(tab) ? tab : "";
   const list = usePages<Ticket>(queryPath("/tickets", {
-    q, status: scope ? "open" : tab, scope, priority, queue_id: queue, sort: reverse ? "reverse" : "due",
+    q, status: unread ? "all" : scope ? "open" : tab, scope, priority, queue_id: queue, sort: reverse ? "reverse" : "due",
   }));
   const count = list.isLoading || list.isError ? "" : " " + list.items.length + (list.hasNextPage ? "+" : "");
   return <div className="page mx-page">
     <header className="page-header"><h1>Поддержка</h1>
       <div className="mx-row"><button className="mx-filter-toggle" aria-label="Фильтры" aria-expanded={show} onClick={() => setShow(!show)}><ListFilter size={18} /></button>
+        {queues.isSuccess && queues.data.items.some(queue => queue.can_manage) && <AnalyticsLink />}
         <Button variant="primary" onClick={() => setCreation(true)}><Plus size={16} /> Новая заявка</Button></div>
     </header>
     <div className={"mx-filters" + (show ? " mx-show" : "")}>
-      <label className="mx-search"><Search size={16} /><input type="search" maxLength={120} placeholder="Номер, тема или клиент" aria-label="Поиск по заявкам" value={search} onChange={(e) => setSearch(e.target.value)} /></label>
+      <div className="mx-inbox-search">
+        <label className="mx-search"><Search size={16} /><input type="search" maxLength={120} placeholder="№, тема, клиент" aria-label="Поиск по заявкам" value={search} onChange={(e) => setSearch(e.target.value)} /></label>
+        <UnreadFilter count={summary.data?.support_unread} active={unread} toggle={() => setTab(unread ? "open" : "unread")} />
+      </div>
       <label className="field"><select aria-label="Очередь" value={queue} onChange={(e) => setQueue(e.target.value)}>
         <option value="">Все очереди</option>{queues.data?.items.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select></label>
@@ -208,6 +216,7 @@ function QueueList({ open }: { open: (id: string) => void }) {
       <div className="mx-tabs">
         <label className="select-control">
           <select aria-label="Фильтр заявок" value={tab} onChange={(e) => setTab(e.target.value)}>
+            {unread && <option value="unread">С непрочитанными{count}</option>}
             {Object.entries(filters).map(([key, label]) => <option key={key} value={key}>{label}{tab === key && count}</option>)}
           </select>
         </label>
@@ -219,7 +228,7 @@ function QueueList({ open }: { open: (id: string) => void }) {
         <button className="mx-row" aria-pressed={reverse} onClick={() => setReverse(!reverse)}>Первый ответ <ArrowDownUp size={13} /></button></div>
       {action.error && <p role="alert">{action.error}</p>}
       {list.isError ? <p className="mx-empty" role="alert">{errorText(list.error)}</p> : list.items.map((ticket) => <div className="mx-ticket-row" key={ticket.id}>
-        <Link to={"/support?ticket=" + ticket.id} className="mx-ticket-link"><span>№{ticket.number}</span><div><strong>{ticket.title}</strong>
+        <Link to={"/support?ticket=" + ticket.id} className="mx-ticket-link"><span>№{ticket.number}<UnreadBadge count={ticket.unread} /></span><div><strong>{ticket.title}</strong>
           <small>{ticket.display_name} · MAX · {time(ticket.last_message_at, session?.workspace.timezone)}</small></div></Link>
         <span className={"mx-chip mx-" + ticket.status}>{statuses[ticket.status]}</span>
         <span className={"mx-priority mx-" + ticket.priority}>{priorities[ticket.priority]}</span>
@@ -230,7 +239,7 @@ function QueueList({ open }: { open: (id: string) => void }) {
         <Due ticket={ticket} now={now} zone={session?.workspace.timezone} />
         <ChevronRight size={16} />
       </div>)}
-      {!list.isError && !list.items.length && <div className="mx-empty">{list.isLoading ? "Загрузка…" : "Заявок нет"}</div>}
+      {!list.isError && !list.items.length && <div className="mx-empty">{list.isLoading ? "Загрузка…" : unread ? "Непрочитанных сообщений нет" : "Заявок нет"}</div>}
       {list.hasNextPage && <Button compact disabled={list.isFetchingNextPage} onClick={() => void list.fetchNextPage()}>Показать ещё</Button>}
     </div>
     {creation && <NewTicket close={() => setCreation(false)} open={open} />}
@@ -240,5 +249,6 @@ function QueueList({ open }: { open: (id: string) => void }) {
 export default function SupportPage() {
   const [params, setParams] = useSearchParams();
   const ticket = safeEntityId(params.get("ticket"));
+  if (!ticket && params.get("view") === "analytics") return <SupportAnalytics />;
   return ticket ? <Detail key={ticket} id={ticket} /> : <QueueList open={(ticket) => setParams({ ticket })} />;
 }

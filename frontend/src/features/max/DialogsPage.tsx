@@ -1,5 +1,5 @@
 import { ChevronLeft, Headset, Inbox, Link2, Plus, Search, TicketPlus } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
 import { Button } from "../../components/Button";
@@ -9,6 +9,7 @@ import { errorText, queryPath, time, useMax, usePages, useSearchValue, useSummar
 import { PublicBotLink } from "./PublicBotLink";
 import { Modal, Routing, type RouteMode } from "./Routing";
 import { Thread } from "./Thread";
+import { UnreadBadge, UnreadFilter } from "./Unread";
 
 function TopicPane({ id, back, select }: { id: string; back: () => void; select: (id: string) => void }) {
   const current = useMax<Topic>("/topics/" + id);
@@ -65,12 +66,13 @@ export default function DialogsPage() {
   const [sharing, setSharing] = useState(false);
   const canShare = !links.isError && !!links.data?.length;
   const { session } = useAuth();
-  const list = usePages<Topic>(queryPath("/topics", { kind: filter === "review" ? "review" : "", scope: filter === "mine" ? "mine" : "", q }));
-  const open = selected ?? (window.matchMedia?.("(max-width: 1050px)")?.matches ? null : list.items[0]?.id);
-  useEffect(() => {
-    // Pin the open topic so incoming messages cannot switch a reply to another customer.
-    if (open && !selected && q === search.trim()) setParams({ topic: open }, { replace: true });
-  }, [open, selected, q, search, setParams]);
+  const list = usePages<Topic>(queryPath("/topics", {
+    kind: filter === "review" ? "review" : "",
+    scope: filter === "mine" || filter === "unread" ? filter : "",
+    q,
+  }));
+  // Only an explicitly opened thread can be read, even as the inbox reorders.
+  const open = selected;
   const clear = () => setParams({}, { replace: true });
   return <div className="page mx-page">
     <header className="page-header"><h1>Диалоги</h1>
@@ -86,7 +88,13 @@ export default function DialogsPage() {
     </Modal>}
     <div className={"mx-panel mx-dialogs" + (open ? " mx-open" : "")}>
       <section className="mx-index">
-        <label className="mx-search"><Search size={16} /><input type="search" maxLength={120} placeholder="Поиск по диалогам" aria-label="Поиск по диалогам" value={search} onChange={(e) => { setSearch(e.target.value); clear(); }} /></label>
+        <div className="mx-inbox-search">
+          <label className="mx-search"><Search size={16} /><input type="search" maxLength={120} placeholder="Поиск по диалогам" aria-label="Поиск по диалогам" value={search} onChange={(e) => { setSearch(e.target.value); clear(); }} /></label>
+          <UnreadFilter count={summary.data?.dialogs_unread} active={filter === "unread"} toggle={() => {
+            setFilter(filter === "unread" ? "all" : "unread");
+            clear();
+          }} />
+        </div>
         <div className="mx-tabs">
           {Object.entries({ review: "Разобрать", mine: "Мои", all: "Все" }).map(([key, label]) =>
             <button key={key} aria-pressed={filter === key} onClick={() => { setFilter(key); clear(); }}>{label}{key === "review" ? " " + (summary.data?.review ?? "") : ""}</button>)}
@@ -97,10 +105,10 @@ export default function DialogsPage() {
             <span><strong className="mx-ellipsis">{t.display_name}</strong><small className="mx-ellipsis">{t.preview}</small>
               <span className="mx-chip">{t.kind === "sale" ? t.deal_title || "Продажа" : t.kind === "support" ? "Заявка №" + t.ticket_number : t.contact_id ? "Выбрать тему" : "Уточнить контакт"}</span>
             </span>
-            <span><small>{time(t.last_message_at, session?.workspace.timezone)}</small>{t.unread > 0 && <b className="nav-count">{t.unread}</b>}</span>
+            <span><small>{time(t.last_message_at, session?.workspace.timezone)}</small><UnreadBadge count={t.unread} /></span>
           </button>)}
           {list.hasNextPage && <Button onClick={() => void list.fetchNextPage()}>Показать ещё</Button>}
-          {!list.isError && !list.items.length && <p className="mx-empty">{list.isLoading ? "Загрузка…" : "Диалогов нет"}</p>}
+          {!list.isError && !list.items.length && <p className="mx-empty">{list.isLoading ? "Загрузка…" : filter === "unread" ? "Непрочитанных сообщений нет" : "Диалогов нет"}</p>}
         </div>
         <footer className="mx-row"><Inbox size={16} /> В очереди разбора · {summary.data?.review ?? "—"}</footer>
       </section>

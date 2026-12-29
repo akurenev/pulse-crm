@@ -55,10 +55,12 @@ def _public_event_payload(
     """Return a minimal invalidation payload, or hide a private user event."""
 
     payload = event.payload if isinstance(event.payload, dict) else {}
-    if event.event_type == "access.changed":
+    if event.event_type in {"access.changed", "topic.read"}:
         recipient_id = payload.get("recipient_id")
         if recipient_id is None or str(recipient_id) != str(user_id):
             return None
+        if event.event_type == "topic.read":
+            return {}
         resource = str(payload.get("resource") or "all")
         return {"resource": resource}
     if event.event_type == "notification.delivered":
@@ -164,7 +166,7 @@ async def _employee_visible_event_ids(
     delivery_events: dict[int, uuid.UUID] = {}
     for event in events:
         payload = event.payload if isinstance(event.payload, dict) else {}
-        if event.event_type == "access.changed":
+        if event.event_type in {"access.changed", "topic.read"}:
             recipient_id = payload.get("recipient_id")
             if recipient_id is not None and str(recipient_id) == str(context.user_id):
                 visible_event_ids.add(event.id)

@@ -13,6 +13,7 @@ import pytest_asyncio
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.events import _employee_visible_event_ids, _public_event_payload
 from app.db import SessionLocal
 from app.integrations.android_push import _data
 from app.integrations.android_subscriptions import register_android_device
@@ -42,6 +43,7 @@ from app.models import (
     DeliveryStatus,
     Membership,
     Pipeline,
+    RealtimeEvent,
     Role,
     Session,
     Stage,
@@ -245,6 +247,55 @@ async def test_sale_split_and_retry(
     assert ticket["id"] == split.json()["ticket_id"]
     assert ticket["topic_id"] != inbox["topic"]
     assert ticket["deal_id"] == deal
+    totals = (await client.get(API + "/topics/summary")).json()
+    assert totals["dialogs_unread"] == 0 and totals["support_unread"] == 1
+
+
+async def test_inbox_counts_inbound_messages_and_keeps_read_positions_monotonic(
+    client: httpx.AsyncClient, inbox: dict[str, Any], db: AsyncSession
+) -> None:
+    path = API + "/topics/" + inbox["topic"]
+    summary = API + "/topics/summary"
+    unread = API + "/topics?scope=unread"
+    fields = dict(
+        workspace_id=inbox["ws"],
+        conversation_id=inbox["chat"].id,
+        topic_id=UUID(inbox["topic"]),
+        direction=MessageDirection.inbound,
+        status=MessageStatus.received,
+    )
+    followup = Message(**fields, body="Дополнение")
+    db.add_all([followup, Message(**fields, metadata_json={"removed": True})])
+    await db.commit()
+    totals = (await client.get(summary)).json()
+    assert totals["review"] == 1 and totals["dialogs_unread"] == 2
+    assert totals["support_unread"] == 0
+    assert (await client.get(unread)).json()["items"][0]["unread"] == 2
+
+    response = await client.post(
+        path + "/resolve",
+        json={"expected_version": 1, "new_contact_name": "Тест", "new_deal_title": "Заказ"},
+    )
+    assert response.status_code == 200
+    totals = (await client.get(summary)).json()
+    assert totals["review"] == 0 and totals["dialogs_unread"] == 2
+    assert (await client.get(unread)).json()["items"][0]["kind"] == "sale"
+    first = {"message_id": inbox["msg"]}
+    latest = {"message_id": str(followup.id)}
+    assert (await client.post(path + "/read", json=first)).status_code == 204
+    assert (await client.get(summary)).json()["dialogs_unread"] == 1
+    assert (await client.post(path + "/read", json=latest)).status_code == 204
+    assert (await client.post(path + "/read", json=first)).status_code == 204
+    assert (await client.get(unread)).json()["items"] == []
+    assert (await client.get(summary)).json()["dialogs_unread"] == 0
+    assert (
+        await db.scalar(
+            sa.select(sa.func.count())
+            .select_from(RealtimeEvent)
+            .where(RealtimeEvent.event_type == "topic.read")
+        )
+        == 2
+    )
 
 
 async def test_duty_claim_note_revoke(
@@ -252,6 +303,12 @@ async def test_duty_claim_note_revoke(
 ) -> None:
     path = API + "/tickets/" + await create(client, inbox)
     topic = API + "/topics/" + inbox["topic"]
+    summary = API + "/topics/summary"
+    unread = API + "/tickets?scope=unread&status=all"
+    totals = (await client.get(summary)).json()
+    assert totals["support_unread"] == 1 and totals["dialogs_unread"] == 0
+    assert (await client.get(API + "/topics?scope=unread")).json()["items"] == []
+    assert (await client.get(unread)).json()["items"][0]["unread"] == 1
     workspace = await db.get(Workspace, inbox["ws"])
     assert workspace
     supervisor = AuthContext(
@@ -266,6 +323,12 @@ async def test_duty_claim_note_revoke(
         entry = (await client.get(API + "/tickets?scope=unassigned")).json()["items"][0]
         assert entry["can_claim"] and not entry["can_manage"]
         assert entry["title"] != "Тест заявки"
+        assert entry["unread"] == 0
+        totals = (await client.get(summary)).json()
+        assert totals["unassigned"] == 1 and totals["support_unread"] == 0
+        assert (await client.get(unread)).json()["items"] == []
+        position = {"message_id": inbox["msg"]}
+        assert (await client.post(topic + "/read", json=position)).status_code == 404
         assert (await client.get(topic + "/messages")).status_code == 404
         assert (await client.get(API + "/admin/support/queues")).status_code == 403
         response = await client.post(path + "/claim", json={"expected_version": 1})
@@ -281,8 +344,22 @@ async def test_duty_claim_note_revoke(
         )
         assert note.json()["notes"][0]["body"] == "Только сотрудникам"
         assert "Только сотрудникам" not in (await client.get(topic + "/messages")).text
+        assert (await client.get(summary)).json()["support_unread"] == 1
+        assert (await client.get(unread)).json()["items"][0]["unread"] == 1
+        assert (await client.post(topic + "/read", json=position)).status_code == 204
+        assert (await client.get(summary)).json()["support_unread"] == 0
+        assert (await client.get(path)).json()["unread"] == 0
+        signal = await db.scalar(
+            sa.select(RealtimeEvent).where(RealtimeEvent.event_type == "topic.read")
+        )
+        assert signal
+        assert _public_event_payload(signal, user_id=supervisor.user_id) == {}
+        assert _public_event_payload(signal, user_id=uuid4()) is None
+        assert await _employee_visible_event_ids(db, [signal], supervisor) == {signal.id}
     finally:
         app.dependency_overrides.pop(get_auth_context)
+    assert (await client.get(summary)).json()["support_unread"] == 1
+    assert (await client.get(path)).json()["unread"] == 1
     settings = inbox["settings"]
     queue = API + "/admin/support/queues/" + inbox["queue"]
     response = await client.patch(

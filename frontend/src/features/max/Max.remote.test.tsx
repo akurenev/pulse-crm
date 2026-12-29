@@ -56,6 +56,47 @@ describe("MAX transport and authorization", () => {
     write.mockRestore();
   });
 
+  it("does not auto-open the first result and keeps a selected conversation open after reading", async () => {
+    const user = userEvent.setup();
+    let unread = 2;
+    api.get.mockImplementation(async (url: string) => {
+      if (url === "/topics/summary") return { dialogs_unread: unread, review: 0 };
+      if (url === "/topics/sale") return { ...topic, unread };
+      if (url === "/topics/sale/messages") return { items: [{ ...record, direction: "inbound", status: "received" }] };
+      if (url === "/max/invites/public-links") return [];
+      return { items: unread ? [{ ...topic, unread }] : [], next_cursor: null };
+    });
+    api.post.mockImplementation(async () => { unread = 0; });
+    renderInApp(<DialogsPage />, "/dialogs");
+    await screen.findByText("Демо-магазин");
+    expect(api.get).not.toHaveBeenCalledWith("/topics/sale", expect.anything());
+    const filter = screen.getByRole("button", { name: "Непрочитанные сообщения" });
+    await user.click(filter);
+    expect(api.get).toHaveBeenCalledWith("/topics?scope=unread", expect.anything());
+    await user.click(await screen.findByRole("button", { name: /Демо-магазин/ }));
+    await screen.findByText("Непрочитанных сообщений нет");
+    expect(api.post).toHaveBeenCalledWith("/topics/sale/read", { message_id: "message" });
+    expect(screen.getByText("Вопрос")).toBeVisible();
+    expect(filter).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("waits for a visible tab and acknowledges each loaded position only once", async () => {
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    try {
+      api.get.mockResolvedValue({ items: [{ ...record, direction: "inbound", status: "received" }] });
+      renderInApp(<Thread topic={{ ...topic, unread: 1 }} />);
+      await screen.findByText("Вопрос");
+      expect(api.post).not.toHaveBeenCalled();
+      hidden.mockReturnValue(false);
+      fireEvent(document, new Event("visibilitychange"));
+      await waitFor(() => expect(api.post).toHaveBeenCalledWith("/topics/sale/read", { message_id: "message" }));
+      fireEvent(document, new Event("visibilitychange"));
+      expect(api.post).toHaveBeenCalledTimes(1);
+    } finally {
+      hidden.mockRestore();
+    }
+  });
+
   it("sorts the whole queue on the server and leaves all available queues in the filter", async () => {
     api.get.mockImplementation(async (url: string) => url === "/support/queues"
       ? { items: [{ id: "duty", name: "Дежурная", can_manage: false }] }
@@ -65,6 +106,8 @@ describe("MAX transport and authorization", () => {
     expect(api.get).toHaveBeenCalledWith("/tickets?status=open&sort=due", expect.anything());
     await userEvent.setup().click(screen.getByRole("button", { name: "Первый ответ" }));
     expect(api.get).toHaveBeenCalledWith("/tickets?status=open&sort=reverse", expect.anything());
+    await userEvent.setup().click(screen.getByRole("button", { name: "Непрочитанные сообщения" }));
+    expect(api.get).toHaveBeenCalledWith("/tickets?status=all&scope=unread&sort=reverse", expect.anything());
   });
 
   it("allows a dispatcher to discuss another agent's ticket and transfer only to managed queues", async () => {

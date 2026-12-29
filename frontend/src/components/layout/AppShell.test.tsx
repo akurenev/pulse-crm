@@ -154,6 +154,24 @@ it("reaches the mail subject switch with Tab in the notification menu", async ()
 });
 
 describe("AppShell realtime refresh", () => {
+  it("uses personal message totals in the sidebar and the mobile menu and refreshes on read", async () => {
+    apiGetMock.mockImplementation(async (path) => path === "/topics/summary"
+      ? { dialogs: true, support: true, review: 4, unassigned: 1, dialogs_unread: 98, support_unread: 3 }
+      : []);
+    const { invalidateQueries, unmount } = renderShell();
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    expect(screen.getByRole("link", { name: "Диалоги" })).toHaveTextContent("98");
+    expect(screen.getByRole("link", { name: "Поддержка" })).toHaveTextContent("3");
+    const more = screen.getByRole("link", { name: "Ещё" });
+    expect(more).toHaveTextContent("99+");
+    expect(more).toHaveAccessibleDescription("Непрочитанных сообщений: 101");
+    const source = currentSource();
+    act(() => source.emit("topic.read"));
+    expect(invalidateQueries).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["max"] }), expect.anything());
+    unmount();
+    expect(source.listenerCount("topic.read")).toBe(0);
+  });
+
   it("hides settings navigation from employees", () => {
     authState.role = "employee";
     renderShell();

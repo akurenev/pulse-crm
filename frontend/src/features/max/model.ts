@@ -44,6 +44,7 @@ export interface Topic {
 
 export interface Ticket {
   id: string;
+  unread: number;
   number: number;
   title: string;
   topic_id: string;
@@ -100,7 +101,14 @@ export interface RouteResult {
   deal_id: string | null;
 }
 
-type Summary = { dialogs: boolean; support: boolean; review: number; unassigned: number };
+type Summary = {
+  dialogs: boolean;
+  support: boolean;
+  review: number;
+  unassigned: number;
+  dialogs_unread: number;
+  support_unread: number;
+};
 export const queryPath = (path: string, params: Record<string, string | null | undefined>) => {
   const query = new URLSearchParams();
   for (const [name, value] of Object.entries(params)) if (value) query.set(name, value);
@@ -131,6 +139,10 @@ export function useMax<T>(path: string, enabled = true) {
   return useQuery({
     queryKey: ["max", path], queryFn: ({ signal }) => read<T>(path, signal), enabled, retry: false,
   });
+}
+
+export function unreadLabel(count?: number) {
+  return count ? `Непрочитанных сообщений: ${count}` : undefined;
 }
 
 export function useSummary() {

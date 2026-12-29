@@ -16,7 +16,7 @@ const tickets: Ticket[] = [];
 function addTopic(id: string, name: string, fields: Partial<Topic> = {}) {
   const topic: Topic = {
     id, display_name: name, connection_name: "Бот компании", channel: "max", kind: "review",
-    version: 1, last_message_at: when(-15), preview: "", unread: 1, can_reply: false,
+    version: 1, last_message_at: when(-15), preview: "", unread: 0, can_reply: false,
     can_transfer: true, transfer_count: 0, ...fields,
   };
   topics.push(topic);
@@ -45,12 +45,14 @@ function addMessage(topic: Topic, minutes: number, body: string, files: Media[] 
     media: files, last_error: null,
   };
   records[topic.id].push(row);
+  if (!sent) topic.unread++;
   topic.preview = body || (files[0]?.kind === "audio" ? "Аудио · 0:09" : files[0]?.filename);
   topic.last_message_at = date;
   return row;
 }
 function ticket(topic: Topic, number: number, title: string, priority: Priority, remaining: number, claimed = false) {
   const row: Ticket = {
+    get unread() { return topic.unread; },
     id: "request-" + number, topic_id: topic.id, number, title, priority, display_name: topic.display_name,
     status: claimed ? "in_progress" : "new", queue_id: "help", queue_name: "Техподдержка", version: 1,
     assignee_id: claimed ? current.id : null, assignee_name: claimed ? current.name : null,
@@ -76,6 +78,7 @@ const sale = addTopic("sale", "Кофейня «Слой»", { ...knownContact, 
 addMessage(sale, -22, "Пришлите расчёт на новую кассу.");
 addMessage(sale, -20, "", [media("Спецификация.pdf", "file")]);
 addMessage(sale, -15, "Отправлю расчёт до конца дня.", [], true);
+sale.unread = 0;
 const voice = () => media("Запись.ogg", "audio", "После обновления касса не печатает чеки. На экране ошибка семнадцать");
 addMessage(sale, -3, "", [voice()]);
 addMessage(sale, -3, "", [media("Ошибка.png", "image")]);
@@ -95,6 +98,7 @@ for (const [i, title] of ["Ошибка подключения", "Обновле
   addMessage(subject, -45 - i, title + ". Помогите, пожалуйста.");
   const item = ticket(subject, 125 - i, title, i === 3 ? "low" : "normal", 75, true);
   if (i > 0) {
+    subject.unread = 0;
     item.first_response_at = when(-33);
     addMessage(subject, -33, "Пришлите, пожалуйста, снимок экрана.", [], true);
     if (i === 1) item.status = "waiting";
@@ -110,7 +114,13 @@ export function requestDemo(path: string, body?: object) {
   const filter = (key: string, value?: string | null) => !query.get(key) || query.get(key) === "all" || query.get(key) === value;
   const page = (items: unknown[]) => ({ items, next_cursor: null });
   if (url === "/max/invites/public-links") return [{ name: "MAX", url: "https://max.example.test/demo_bot" }];
-  if (url === "/topics/summary") return { dialogs: true, support: true, review: topics.filter((x) => x.kind === "review").length, unassigned: tickets.filter((x) => x.can_claim).length };
+  if (url === "/topics/summary") return {
+    dialogs: true, support: true,
+    review: topics.filter((x) => x.kind === "review").length,
+    unassigned: tickets.filter((x) => x.can_claim).length,
+    dialogs_unread: topics.reduce((sum, x) => sum + (x.kind === "support" ? 0 : x.unread), 0),
+    support_unread: tickets.reduce((sum, x) => sum + x.unread, 0),
+  };
   if (url.includes("/support/queues")) {
     if (!body) return { items: url.startsWith("/admin") ? queues : queues.map(({ id, name }) => ({ id, name, can_manage: true })) };
     const queue = queues.find((q) => url.endsWith("/" + q.id));
@@ -137,7 +147,7 @@ export function requestDemo(path: string, body?: object) {
       const items = tickets.filter((x) => matches(x.title + " " + x.display_name + " " + x.number)
         && filter("priority", x.priority) && filter("queue_id", x.queue_id) && filter("deal_id", x.deal_id) && filter("contact_id", x.contact_id)
         && (query.get("status") === "open" ? !["resolved", "closed"].includes(x.status) : filter("status", x.status))
-        && filter("scope", x.assignee_id === current.id ? "mine" : x.assignee_id ? "" : "unassigned"));
+        && (query.get("scope") === "unread" ? x.unread > 0 : filter("scope", x.assignee_id === current.id ? "mine" : x.assignee_id ? "" : "unassigned")));
       const due = (x: Ticket) => x.first_response_at ? Infinity : Date.parse(x.first_response_due_at);
       if (query.has("sort")) items.sort((a, b) => (due(a) - due(b)) * (query.get("sort") === "reverse" ? -1 : 1));
       return page(items);
@@ -159,7 +169,9 @@ export function requestDemo(path: string, body?: object) {
     return item;
   }
   if (resource === "topics") {
-    if (!id) return page(topics.filter((x) => matches(x.display_name + " " + x.preview) && filter("kind", x.kind) && filter("deal_id", x.deal_id) && filter("contact_id", x.contact_id) && (query.get("scope") !== "mine" || x.kind === "sale")));
+    if (!id) return page(topics.filter((x) => matches(x.display_name + " " + x.preview) && filter("kind", x.kind) && filter("deal_id", x.deal_id) && filter("contact_id", x.contact_id)
+      && (query.get("scope") !== "mine" || x.kind === "sale")
+      && (query.get("scope") !== "unread" || (x.unread > 0 && x.kind !== "support"))));
     const topic = topics.find((t) => t.id === id)!;
     if (!action) return topic;
     if (action === "read") { topic.unread = 0; return; }
@@ -177,6 +189,7 @@ export function requestDemo(path: string, body?: object) {
         target = addTopic(uid(), topic.display_name, { contact_id: topic.contact_id });
         records[target.id] = records[id].filter((x) => selected.includes(x.id)).map((x) => ({ ...x, topic_id: target.id }));
         records[id] = records[id].filter((x) => !selected.includes(x.id));
+        target.unread = records[target.id].filter((x) => x.direction === "inbound").length;
         topic.transfer_count += selected.length;
         if ((body as { link_deal?: boolean }).link_deal) Object.assign(target, { deal_id: topic.deal_id, deal_title: topic.deal_title });
       }

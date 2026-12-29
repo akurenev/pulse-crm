@@ -1,11 +1,12 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { LockKeyhole, Paperclip, Reply, Send, SquarePen, X } from "lucide-react";
+import { LockKeyhole, Paperclip, Reply, Send, SquarePen, X, Zap } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import { Button } from "../../components/Button";
 import { useAuth } from "../../state/auth-store";
 import { change, errorText, messageText, time, useAction, usePages, type Message, type Ticket, type Topic } from "./model";
 import { MediaCard } from "./MediaCard";
+import { QuickRepliesDialog } from "./QuickReplies";
 import "./max.css";
 
 function Delivery({ message, allowed }: { message: Message; allowed: boolean }) {
@@ -33,6 +34,8 @@ function Composer({ topic, ticket, reply, clear, canReply }: { topic: Topic; tic
   const [noteSelected, setIsNote] = useState(false);
   const isNote = !canReply || noteSelected;
   const [draft, setDraft] = useState("");
+  const [showReplies, setShowReplies] = useState(false);
+  const editor = useRef<HTMLTextAreaElement>(null);
   const [note, setNote] = useState("");
   const [file, setFile] = useState<File>();
   const input = useRef<HTMLInputElement>(null);
@@ -41,6 +44,14 @@ function Composer({ topic, ticket, reply, clear, canReply }: { topic: Topic; tic
   const action = useAction();
   const tooBig = Boolean(file && file.size > 20 * 1024 * 1024);
   const enabled = isNote ? note.trim() : !tooBig && (draft.trim() || file);
+  function insertReply(value: string) {
+    setDraft(value);
+    key.current = "";
+    requestAnimationFrame(() => {
+      editor.current?.focus();
+      editor.current?.setSelectionRange(value.length, value.length);
+    });
+  }
   function submit(e: FormEvent) {
     e.preventDefault();
     if (!enabled) return;
@@ -76,18 +87,24 @@ function Composer({ topic, ticket, reply, clear, canReply }: { topic: Topic; tic
         {file && <div className="mx-row"><span className="mx-ellipsis">{file.name}</span><button type="button" aria-label="Убрать файл" onClick={() => { key.current = ""; setFile(undefined); }}><X size={15} /></button></div>}
         {tooBig && <p role="alert">Файл больше 20 МБ</p>}
       </>}
-      <textarea disabled={action.busy} rows={ticket ? 2 : 1} maxLength={isNote ? 4000 : 3900}
+      <textarea ref={editor} disabled={action.busy} rows={ticket ? 2 : 1} maxLength={isNote ? 4000 : 3900}
         placeholder={isNote ? "Написать заметку команде" : ticket ? "Написать в MAX по заявке №" + ticket.number : "Написать сообщение в MAX · " + topic.display_name}
         value={isNote ? note : draft} onChange={(e) => { if (isNote) setNote(e.target.value); else { setDraft(e.target.value); key.current = ""; } }}
         onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) e.currentTarget.form?.requestSubmit(); }} />
-      <div className="mx-row">
+      <div className="mx-row mx-composer-actions">
         {!isNote && <>
           <input ref={input} type="file" hidden accept=".jpg,.jpeg,.png,.gif,.webp,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.odp,.rtf,.txt,.csv" onChange={(e) => { setFile(e.target.files?.[0]); e.target.value = ""; key.current = ""; }} />
-          <button type="button" disabled={action.busy} className="mx-row" aria-label="Прикрепить файл" onClick={() => input.current?.click()}><Paperclip size={17} /> До 20 МБ</button>
+          <button type="button" disabled={action.busy} className="mx-row" aria-label="Прикрепить файл" title="Прикрепить файл до 20 МБ" onClick={() => input.current?.click()}><Paperclip size={17} /><span className="mx-attach-size">До 20 МБ</span></button>
+          <button type="button" disabled={action.busy} className="mx-row mx-replies-trigger" aria-label="Быстрые ответы"
+            title="Быстрые ответы" aria-haspopup="dialog" onClick={() => setShowReplies(true)}>
+            <Zap size={17} /><span className="mx-replies-label">Быстрые ответы</span>
+          </button>
         </>}
         <Button compact variant="primary" type="submit" disabled={!enabled || action.busy}>{isNote ? <><SquarePen size={15} /> Сохранить заметку</> : <><Send size={14} /> Отправить</>}</Button>
       </div>
     </form>
+    {showReplies && !isNote && <QuickRepliesDialog target={{ topicId: topic.id, draft, insert: insertReply }}
+      close={() => setShowReplies(false)} />}
     {action.error && <p role="alert">{action.error}</p>}
   </div>;
 }
@@ -101,6 +118,7 @@ export function Thread({ topic, ticket, footer }: { topic: Topic; ticket?: Ticke
   const [quoted, setQuoted] = useState<string>();
   const area = useRef<HTMLDivElement>(null);
   const lastId = messages.at(-1)?.id;
+  const acknowledged = useRef<string | undefined>(undefined);
   const allowed = ticket ? ticket.can_reply && topic.can_reply : topic.kind === "sale" && topic.can_reply;
   const canNote = ticket && ticket.status !== "closed" && (ticket.can_reply || ticket.can_manage);
   const pending = messages.some((m) => ["queued", "sending"].includes(m.status) || m.media.some((a) => a.status === "pending" || ["pending", "processing"].includes(a.asr_status)));
@@ -115,15 +133,20 @@ export function Thread({ topic, ticket, footer }: { topic: Topic; ticket?: Ticke
     if (area.current) area.current.scrollTop = area.current.scrollHeight;
   }, [lastId, ticket?.notes.length]);
   useEffect(() => {
-    if (!lastId || !topic.unread) return;
+    if (!lastId || !topic.unread || history.isError || history.isFetching) return;
     const acknowledge = () => {
-      if (!document.hidden) void change("/topics/" + topic.id + "/read", { message_id: lastId })
-        .then(() => cache.invalidateQueries({ queryKey: ["max"] })).catch(() => undefined);
+      if (document.hidden || acknowledged.current === lastId) return;
+      acknowledged.current = lastId;
+      void change("/topics/" + topic.id + "/read", { message_id: lastId })
+        .then(() => cache.invalidateQueries({ queryKey: ["max"] }))
+        .catch(() => {
+          if (acknowledged.current === lastId) acknowledged.current = undefined;
+        });
     };
     acknowledge();
     document.addEventListener("visibilitychange", acknowledge);
     return () => document.removeEventListener("visibilitychange", acknowledge);
-  }, [lastId, topic.id, topic.unread, cache]);
+  }, [lastId, topic.id, topic.unread, history.isError, history.isFetching, cache]);
   if (history.isError) return <p role="alert">{errorText(history.error)} <button onClick={() => void history.refetch()}>Обновить</button></p>;
   const notes = ticket?.notes ?? [];
   const timeline = [...messages, ...notes].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));

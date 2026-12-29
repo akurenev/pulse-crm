@@ -37,6 +37,7 @@ import { Fragment, useEffect, useId, useMemo, useRef, useState, type FormEvent, 
 import AndroidRelease from "../components/AndroidRelease";
 import { PublicBotLink } from "../features/max/PublicBotLink";
 import { MaxEditor, QueueSettings } from "../features/max/Settings";
+import { QuickRepliesSettings } from "../features/max/QuickReplies";
 import { Button } from "../components/Button";
 import { contacts as demoContacts } from "../data/demo";
 import { ApiError, api, remoteEnabled } from "../lib/api";
@@ -699,6 +700,7 @@ export function MaxIntegration({ pipelines, currentPipelineId, routingLoading }:
           <Button compact variant={bots.length ? "secondary" : "primary"} disabled={disabled} onClick={() => setEditor("new")}>
             <Plus size={16} />{bots.length ? "Подключить другого бота" : "Подключить бота MAX"}
           </Button>
+          <QuickRepliesSettings />
           {!bots.length && <p>Для приёма заявок сначала создайте очередь в разделе «Очереди поддержки».</p>}
         </div>
       </>}

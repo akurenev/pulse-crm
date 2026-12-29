@@ -147,3 +147,15 @@ class MaxRevision(Scoped, Base):
     mid: Mapped[str] = mapped_column(sa.String(512))
     removed: Mapped[bool] = mapped_column(default=False)
     occurred_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))
+
+
+class MaxQuickReplies(Base):
+    """A workspace's small, ordered list is edited as one versioned resource."""
+
+    __tablename__ = "max_quick_replies"
+
+    workspace_id: Mapped[UUID] = mapped_column(
+        UUID_TYPE, sa.ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True
+    )
+    version: Mapped[int]
+    items: Mapped[list[dict[str, str]]] = mapped_column(JSON_TYPE)

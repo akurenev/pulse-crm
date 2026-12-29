@@ -22,7 +22,8 @@ import {
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 
-import { useSummary } from "../../features/max/model";
+import { unreadLabel, useSummary } from "../../features/max/model";
+import { UnreadBadge } from "../../features/max/Unread";
 import { users } from "../../data/demo";
 import { safeEntityId } from "../../lib/deep-links";
 import { isAndroidClient } from "../../lib/android-push";
@@ -99,7 +100,7 @@ function useNavigation() {
     if (to === "/dialogs") return available?.dialogs;
     if (to === "/support") return available?.support;
     return true;
-  }).map((item) => ({ ...item, count: item.to === "/dialogs" ? available?.review : item.to === "/support" ? available?.unassigned : 0 }));
+  }).map((item) => ({ ...item, count: item.to === "/dialogs" ? available?.dialogs_unread : item.to === "/support" ? available?.support_unread : 0 }));
 }
 
 export function MorePage() {
@@ -107,8 +108,8 @@ export function MorePage() {
   return <nav className="page more-menu" aria-label="Другие разделы">
     <h1>Ещё</h1>
     {links.filter((item) => item.desktopOnly).map(({ to, label, icon: Icon, count }) => (
-      <NavLink key={to} to={to}><Icon size={19} />{label}
-        {count ? <span className="nav-count">{count}</span> : null}<ChevronRight size={16} />
+      <NavLink key={to} to={to} aria-label={label} aria-description={unreadLabel(count)}><Icon size={19} />{label}
+        <UnreadBadge count={count} /><ChevronRight size={16} />
       </NavLink>
     ))}
   </nav>;
@@ -122,6 +123,7 @@ export function AppShell() {
   const navigate = useNavigate();
   const location = useLocation();
   const links = useNavigation();
+  const moreUnread = links.reduce((sum, link) => sum + (link.desktopOnly ? link.count ?? 0 : 0), 0);
   const name = session?.user.full_name ?? users.ak.name;
   const currentUser: UserSummary = {
     id: session?.user.id ?? users.ak.id,
@@ -155,9 +157,9 @@ export function AppShell() {
         <BrandMark />
         <nav className="sidebar__nav" aria-label="Основная навигация">
           {links.map(({ to, label, icon: Icon, end, count }) => (
-            <NavLink key={to} to={to} end={end} aria-label={label} title={label} className={({ isActive }) => `nav-item${isActive ? " nav-item--active" : ""}`}>
+            <NavLink key={to} to={to} end={end} aria-label={label} aria-description={unreadLabel(count)} title={label} className={({ isActive }) => `nav-item${isActive ? " nav-item--active" : ""}`}>
               <Icon size={20} strokeWidth={1.8} aria-hidden="true" />
-              <span>{label}</span>{count ? <span className="nav-count">{count}</span> : null}
+              <span>{label}</span><UnreadBadge count={count} />
             </NavLink>
           ))}
         </nav>
@@ -192,8 +194,9 @@ export function AppShell() {
             <span>{label}</span>
           </NavLink>
         ))}
-        <NavLink to="/more" className={({ isActive }) => `bottom-nav__item${isActive || links.some((item) => item.desktopOnly && item.to === location.pathname) ? " bottom-nav__item--active" : ""}`}>
+        <NavLink to="/more" aria-label="Ещё" aria-description={unreadLabel(moreUnread)} className={({ isActive }) => `bottom-nav__item${isActive || links.some((item) => item.desktopOnly && item.to === location.pathname) ? " bottom-nav__item--active" : ""}`}>
           <Menu size={22} strokeWidth={1.8} aria-hidden="true" />
+          <UnreadBadge count={moreUnread} />
           <span>Ещё</span>
         </NavLink>
       </nav>
@@ -349,6 +352,10 @@ function useRealtimeRefresh(refreshSession: (options?: { failClosed?: boolean })
       startFallback();
       probeSession();
     };
+    const refreshReadCounts = () => {
+      void queryClient.invalidateQueries({ queryKey: ["max"], refetchType: "active" }, { cancelRefetch: false });
+    };
+    source.addEventListener("topic.read", refreshReadCounts);
     source.addEventListener("open", handleOpen);
     source.addEventListener("error", handleError);
     source.addEventListener("access.changed", handleAccessChanged);
@@ -361,6 +368,7 @@ function useRealtimeRefresh(refreshSession: (options?: { failClosed?: boolean })
       disposed = true;
       stopFallback();
       if (refreshTimeout !== null) window.clearTimeout(refreshTimeout);
+      source.removeEventListener("topic.read", refreshReadCounts);
       source.removeEventListener("open", handleOpen);
       source.removeEventListener("error", handleError);
       source.removeEventListener("access.changed", handleAccessChanged);

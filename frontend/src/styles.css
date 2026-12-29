@@ -1707,3 +1707,33 @@ a {
 .nav-item:has(.nav-count) { gap: 8px; padding-right: 8px; }
 .nav-item > svg { flex-shrink: 0; }
 .nav-item .nav-count { padding-inline: 5px; }
+.bottom-nav__item, .nav-item { position: relative; }
+.bottom-nav__item .nav-count,
+.app-shell--collapsed .nav-item .nav-count {
+  position: absolute;
+  display: block;
+  top: 0;
+  right: 0;
+  padding-inline: 4px;
+  min-width: 17px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: white;
+  text-align: center;
+  font-size: 10px;
+  line-height: 15px;
+  box-shadow: 0 0 0 2px white;
+}
+.bottom-nav__item .nav-count { top: calc(50% - 27px); right: max(0px, 50% - 24px); }
+@media (min-width: 721px) and (max-width: 900px) {
+  .nav-item:has(.nav-count) { padding-right: 0; }
+  .nav-item .nav-count {
+    display: block;
+    position: absolute;
+    top: 0;
+    right: 0;
+    background: var(--accent);
+    color: white;
+    box-shadow: 0 0 0 2px white;
+  }
+}

@@ -18,6 +18,9 @@
   и [заполнение пустых полей через DaData](docs/user-guide.md#settings-dadata).
 - **Общение.** Общие каналы Email, Telegram и MAX, [личная почта сотрудников](docs/user-guide.md#mail)
   по IMAP/SMTP, вебхуки и формы для сайта.
+- **Поддержка в MAX.** [Заявки](docs/user-guide.md#support-tickets), персональные
+  счётчики непрочитанных сообщений, [быстрые ответы](docs/user-guide.md#max-quick-replies)
+  и [аналитика очередей](docs/user-guide.md#support-analytics).
 - **На телефоне.** [Клиент для Android](docs/user-guide.md#android) открывает
   почту и другие разделы CRM, принимает фоновые уведомления через Firebase.
   [Сборка APK и AAB](docs/admin-guide.md#приложение-для-android) выполняется отдельно.

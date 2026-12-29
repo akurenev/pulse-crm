@@ -54,7 +54,7 @@ from app.integrations.topics import (
     ticket_for,
     topic_access,
 )
-from app.models import Contact, Deal, DealContact, Role, Stage, StageType, utcnow
+from app.models import Contact, Deal, DealContact, RealtimeEvent, Role, Stage, StageType, utcnow
 from app.pagination import decode_cursor, encode_cursor
 from app.security import AuthContext, CurrentMutationUser, CurrentUser
 from app.services.access import contact_access_condition, ensure_contact_access, ensure_deal_access
@@ -101,6 +101,28 @@ def cursor_filter(cursor: str | None, column: Any, pk: Any) -> Any:
     )
 
 
+def read_position(context: AuthContext) -> Any:
+    return sa.and_(
+        TopicRead.topic_id == Topic.id,
+        TopicRead.workspace_id == context.workspace_id,
+        TopicRead.user_id == context.user_id,
+    )
+
+
+def unread_messages() -> Any:
+    return (
+        sa.select(sa.func.count(Message.id))
+        .where(
+            Message.topic_id == Topic.id,
+            Message.direction == MessageDirection.inbound,
+            Message.metadata_json["removed"].as_boolean().is_not(True),
+            sa.or_(TopicRead.read_at.is_(None), Message.created_at > TopicRead.read_at),
+        )
+        .correlate(Topic, TopicRead)
+        .scalar_subquery()
+    )
+
+
 def topic_query(context: AuthContext) -> Any:
     preview = (
         sa.select(Message.body)
@@ -108,16 +130,6 @@ def topic_query(context: AuthContext) -> Any:
         .order_by(Message.created_at.desc(), Message.id.desc())
         .limit(1)
         .correlate(Topic)
-        .scalar_subquery()
-    )
-    unread = (
-        sa.select(sa.func.count(Message.id))
-        .where(
-            Message.topic_id == Topic.id,
-            Message.direction == "inbound",
-            sa.or_(TopicRead.read_at.is_(None), Message.created_at > TopicRead.read_at),
-        )
-        .correlate(Topic, TopicRead)
         .scalar_subquery()
     )
     return (
@@ -130,14 +142,12 @@ def topic_query(context: AuthContext) -> Any:
             Ticket,
             Stage.stage_type,
             preview,
-            unread,
+            unread_messages(),
         )
         .select_from(Topic)
         .join(Conversation, Conversation.id == Topic.conversation_id)
         .join(ChannelConnection, ChannelConnection.id == Conversation.channel_connection_id)
-        .outerjoin(
-            TopicRead, sa.and_(TopicRead.topic_id == Topic.id, TopicRead.user_id == context.user_id)
-        )
+        .outerjoin(TopicRead, read_position(context))
         .outerjoin(Deal, Deal.id == Topic.deal_id)
         .outerjoin(Stage, Stage.id == Deal.stage_id)
         .outerjoin(Ticket, Ticket.topic_id == Topic.id)
@@ -193,11 +203,34 @@ def topic_item(row: Any, context: AuthContext) -> dict[str, Any]:
 @router.get("/summary")
 async def summary(context: CurrentUser, db: AsyncSession = Depends(get_session)) -> dict[str, Any]:
     ws = context.workspace_id
-    review = await db.scalar(
-        sa.select(sa.func.count())
+    # Count messages across all accessible pages. Support may also be linked to
+    # a deal, but its messages belong exclusively to the support counter.
+    totals = await db.execute(
+        sa.select(
+            Topic.kind,
+            sa.func.count().label("topic_count"),
+            sa.func.sum(unread_messages()).label("unread"),
+        )
         .select_from(Topic)
-        .where(topic_access(context), Topic.kind == "review")
+        .join(Conversation, Conversation.id == Topic.conversation_id)
+        .join(ChannelConnection, ChannelConnection.id == Conversation.channel_connection_id)
+        .outerjoin(TopicRead, read_position(context))
+        .where(
+            Conversation.workspace_id == ws,
+            ChannelConnection.workspace_id == ws,
+            ChannelConnection.kind == ChannelKind.max,
+            topic_access(context),
+        )
+        .group_by(Topic.kind)
     )
+    review = dialogs_unread = support_unread = 0
+    for row in totals:
+        if row.kind == "review":
+            review = row.topic_count
+        if row.kind == "support":
+            support_unread = int(row.unread)
+        else:
+            dialogs_unread += int(row.unread)
     free = await db.scalar(
         sa.select(sa.func.count())
         .select_from(Ticket)
@@ -221,7 +254,14 @@ async def summary(context: CurrentUser, db: AsyncSession = Depends(get_session))
         )
         .limit(1)
     )
-    return dict(review=review, unassigned=free, support=bool(member), dialogs=bool(channel))
+    return dict(
+        review=review,
+        unassigned=free,
+        support=bool(member),
+        dialogs=bool(channel),
+        dialogs_unread=dialogs_unread,
+        support_unread=support_unread,
+    )
 
 
 @router.get("")
@@ -231,7 +271,7 @@ async def list_topics(
     deal_id: UUID | None = None,
     contact_id: UUID | None = None,
     kind: Literal["sale", "support", "review"] | None = None,
-    scope: Literal["mine", "all"] = "all",
+    scope: Literal["mine", "all", "unread"] = "all",
     q: str = Query("", max_length=120),
     cursor: str | None = None,
     limit: int = Query(40, ge=1, le=100),
@@ -258,6 +298,8 @@ async def list_topics(
                 Topic.assignee_id == context.user_id,
             )
         )
+    if scope == "unread":
+        stmt = stmt.where(Topic.kind.in_(["sale", "review"]), unread_messages() > 0)
     if kind:
         stmt = stmt.where(Topic.kind == kind)
     if q:
@@ -398,13 +440,21 @@ async def mark_read(
     stmt = _insert_for(db, TopicRead).values(
         topic_id=topic_id, user_id=context.user_id, workspace_id=context.workspace_id, read_at=at
     )
-    await db.execute(
+    advanced = await db.scalar(
         stmt.on_conflict_do_update(
             index_elements=[TopicRead.topic_id, TopicRead.user_id],
             set_={"read_at": at},
             where=TopicRead.read_at < at,
-        )
+        ).returning(TopicRead.id)
     )
+    if advanced:
+        db.add(
+            RealtimeEvent(
+                workspace_id=context.workspace_id,
+                event_type="topic.read",
+                payload={"recipient_id": str(context.user_id)},
+            )
+        )
     await db.commit()
 
 

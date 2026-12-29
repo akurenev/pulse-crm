@@ -20,9 +20,11 @@ from app.integrations.topic_api import (
     cursor_filter,
     linked_deal,
     locked_origin,
+    read_position,
+    unread_messages,
 )
 from app.integrations.topic_models import ConversationTopic as Topic
-from app.integrations.topic_models import QueueMember, SupportQueue, TicketNote
+from app.integrations.topic_models import QueueMember, SupportQueue, TicketNote, TopicRead
 from app.integrations.topic_models import SupportTicket as Ticket
 from app.integrations.topics import (
     conflict,
@@ -254,9 +256,11 @@ def ticket_query(context: AuthContext) -> Any:
             Contact,
             Deal,
             Conversation.participant,
+            unread_messages(),
         )
         .select_from(Ticket)
         .join(Topic, Topic.id == Ticket.topic_id)
+        .outerjoin(TopicRead, read_position(context))
         .join(Conversation, Conversation.id == Topic.conversation_id)
         .join(SupportQueue, SupportQueue.id == Ticket.queue_id)
         .join(
@@ -297,7 +301,7 @@ def ticket_query(context: AuthContext) -> Any:
 
 
 def ticket_item(row: Any, context: AuthContext) -> dict[str, Any]:
-    ticket, topic, queue, role, agent, contact, deal, participant = row
+    ticket, topic, queue, role, agent, contact, deal, participant, unread = row
     manage = role == "dispatcher"
     mine = ticket.assignee_id == context.user_id
     visible = mine or manage
@@ -310,6 +314,7 @@ def ticket_item(row: Any, context: AuthContext) -> dict[str, Any]:
         id=ticket.id,
         number=ticket.number,
         title=ticket.title if visible else "Новая заявка",
+        unread=unread if visible else 0,
         topic_id=topic.id,
         queue_id=queue.id,
         queue_name=queue.name,
@@ -342,7 +347,7 @@ async def inbox(
     db: AsyncSession = Depends(get_session),
     status: Literal["new", "in_progress", "waiting", "resolved", "closed", "open", "all"] = "open",
     priority: Priority | None = None,
-    scope: Literal["all", "mine", "unassigned"] = "all",
+    scope: Literal["all", "mine", "unassigned", "unread"] = "all",
     sort: Literal["due", "reverse", "recent"] = "recent",
     q: str = Query("", max_length=120),
     queue_id: UUID | None = None,
@@ -371,8 +376,10 @@ async def inbox(
         stmt = stmt.where(Ticket.assignee_id.is_(None))
     if queue_id:
         stmt = stmt.where(Ticket.queue_id == queue_id)
-    if deal_id or contact_id or q:
+    if deal_id or contact_id or q or scope == "unread":
         stmt = stmt.where(ticket_access(context.workspace_id, context.user_id))
+    if scope == "unread":
+        stmt = stmt.where(unread_messages() > 0)
     if deal_id:
         stmt = stmt.where(Deal.id == deal_id)
     if contact_id:
