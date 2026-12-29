@@ -73,11 +73,14 @@ from app.integrations.models import (
     ScheduledEventMarker,
 )
 from app.integrations.notifications import (
+    ASSIGNEE_SUFFIX,
     EMPLOYEE_RULE_CHANNELS,
     IN_APP_CHANNELS,
     NotificationConsentError,
     NotificationTemplateError,
     queue_notification,
+    requires_deal_assignment,
+    uses_deal_assignee,
 )
 from app.integrations.purchases import ensure_purchase_task
 from app.integrations.s3 import AttachmentStorage, AttachmentValidationError
@@ -1029,9 +1032,9 @@ class RuntimeHandlers:
                 if self.notification_expander is not None:
                     await self.notification_expander(session, event)
                 else:
-                    await self._expand_static_notification_rules(session, event)
+                    await self._expand_notification_rules(session, event)
 
-    async def _expand_static_notification_rules(
+    async def _expand_notification_rules(
         self, session: AsyncSession, event: OutboxEvent
     ) -> None:
         rows = (
@@ -1053,13 +1056,37 @@ class RuntimeHandlers:
             return
         target_entity_type, target_entity_id = await _trusted_notification_target(session, event)
         for rule, template in matching_rows:
+            recipients = rule.recipients
+            try:
+                dynamic = uses_deal_assignee(
+                    recipients,
+                    audience=rule.audience,
+                    channel=rule.channel,
+                    event_type=rule.event_type,
+                )
+            except ValueError:
+                # A malformed stored selector must never fall back to a supplied address.
+                continue
+            if dynamic:
+                if target_entity_type != "deal" or target_entity_id is None:
+                    continue
+                assignee_id = await session.scalar(
+                    sa.select(Deal.assignee_id).where(
+                        Deal.workspace_id == event.workspace_id,
+                        Deal.id == target_entity_id,
+                        Deal.deleted_at.is_(None),
+                    )
+                )
+                if assignee_id is None:
+                    continue
+                recipients = [{"recipient_id": str(assignee_id), "address": str(assignee_id)}]
             default_variables = {
                 "event_type": event.event_type,
                 "entity_id": str(event.aggregate_id),
                 **_notification_event_variables(event.event_type),
                 **event.payload,
             }
-            for index, recipient in enumerate(rule.recipients):
+            for index, recipient in enumerate(recipients):
                 if not isinstance(recipient, dict):
                     continue
                 address = str(
@@ -1114,6 +1141,7 @@ class RuntimeHandlers:
                             target_entity_id=target_entity_id,
                         )
                         variables.update(_notification_event_variables(event.event_type))
+                suffix = ASSIGNEE_SUFFIX if dynamic else f":recipient:{index}"
                 try:
                     await queue_notification(
                         session,
@@ -1132,7 +1160,7 @@ class RuntimeHandlers:
                             if recipient.get("normalized_address")
                             else None
                         ),
-                        dedupe_key=f"rule:{rule.id}:event:{event.id}:recipient:{index}",
+                        dedupe_key=f"rule:{rule.id}:event:{event.id}{suffix}",
                         variables=variables,
                         scheduled_at=self.now() + timedelta(seconds=rule.delay_seconds),
                     )
@@ -1312,6 +1340,8 @@ class RuntimeHandlers:
             or delivery.recipient_address != str(recipient_id)
         ):
             return False
+        if requires_deal_assignment(delivery):
+            return await push_target_visible(session, delivery, lock=True)
         if delivery.target_entity_type in {"ticket", "topic"}:
             return delivery.channel in {"web_push", "android_push"} and await push_target_visible(
                 session, delivery, lock=True

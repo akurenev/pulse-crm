@@ -24,9 +24,10 @@ from app.integrations.models import (
     NotificationDelivery,
     WebPushSubscription,
 )
+from app.integrations.notifications import ASSIGNEE_SUFFIX, requires_deal_assignment
 from app.integrations.secrets import SecretCipher, SecretCipherError
 from app.mail.models import MailAccount, MailFolder, MailMessage
-from app.models import DeliveryStatus, OutboxEvent, User
+from app.models import Deal, DeliveryStatus, OutboxEvent, User
 from app.services.access import notification_target_access_allowed
 from app.services.jobs import SessionFactory
 
@@ -583,6 +584,7 @@ async def enqueue_rule_push_delivery(
     ):
         return None
     prefix = "web-push:in-app" if delivery.channel == "in_app" else "push:rule"
+    suffix = ASSIGNEE_SUFFIX if requires_deal_assignment(delivery) else ""
     queued = await enqueue_web_push_delivery(
         session,
         workspace_id=delivery.workspace_id,
@@ -593,7 +595,7 @@ async def enqueue_rule_push_delivery(
         template_id=delivery.template_id,
         target_entity_type=delivery.target_entity_type,
         target_entity_id=delivery.target_entity_id,
-        dedupe_key=f"{prefix}:{delivery.id}",
+        dedupe_key=f"{prefix}:{delivery.id}{suffix}",
         scheduled_at=now,
     )
     return queued.delivery if queued else None
@@ -609,7 +611,19 @@ def _truncate_utf8(value: str, maximum_bytes: int) -> str:
 async def push_target_visible(
     db: AsyncSession, delivery: NotificationDelivery, *, lock: bool = False
 ) -> bool:
-    """MAX queue and review access can change independently of the employee's role."""
+    """Queue access and dynamic deal assignment apply to all roles, including owners."""
+    if requires_deal_assignment(delivery):
+        if delivery.target_entity_type != "deal" or delivery.recipient_id is None:
+            return False
+        target = sa.select(Deal.id).where(
+            Deal.id == delivery.target_entity_id,
+            Deal.workspace_id == delivery.workspace_id,
+            Deal.deleted_at.is_(None),
+            Deal.assignee_id == delivery.recipient_id,
+        )
+        if lock:
+            target = target.with_for_update()
+        return await db.scalar(target) is not None
     if delivery.target_entity_type not in {"ticket", "topic"}:
         return True
     return await notification_target_access_allowed(

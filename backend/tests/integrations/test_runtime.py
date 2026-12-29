@@ -2007,3 +2007,126 @@ async def test_restricted_employee_rechecks_ownership_after_delivery_has_started
     assert delivery.status is DeliveryStatus.failed
     assert delivery.last_error is not None
     assert "suppressed" in delivery.last_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "assigned",
+        "missing",
+        "foreign",
+        "unassigned",
+        "inactive",
+        "nonmember",
+        "deleted",
+        "mixed",
+        "reassigned",
+        "reassigned_before_push",
+    ],
+)
+async def test_inbound_rule_resolves_current_deal_assignee(
+    db: AsyncSession, integration_domain: dict[str, Any], scenario: str
+) -> None:
+    workspace, user, deal = (integration_domain[k] for k in ("workspace", "user", "deal"))
+    template = NotificationTemplate(
+        workspace_id=workspace.id,
+        name="Incoming",
+        channel="in_app",
+        body_template="Новое сообщение {deal_id}",
+    )
+    db.add(template)
+    await db.flush()
+    rule = NotificationRule(
+        workspace_id=workspace.id,
+        template_id=template.id,
+        name="Incoming to current assignee",
+        event_type="message.inbound.received",
+        audience=NotificationAudience.employee,
+        channel="in_app",
+        recipients=[{"kind": "deal_assignee"}],
+        is_enabled=True,
+    )
+    event = OutboxEvent(
+        workspace_id=workspace.id,
+        event_type=rule.event_type,
+        aggregate_type="message",
+        aggregate_id=uuid.uuid4(),
+        payload={"deal_id": str(deal.id), "assignee_id": str(uuid.uuid4())},
+        available_at=FIXED_NOW,
+    )
+    if scenario == "missing":
+        event.payload = {}
+    elif scenario == "foreign":
+        foreign = Workspace(name="Other", slug="other")
+        db.add(foreign)
+        await db.flush()
+        deal.workspace_id = foreign.id
+    elif scenario == "unassigned":
+        deal.assignee_id = None
+    elif scenario == "inactive":
+        user.is_active = False
+    elif scenario == "nonmember":
+        await db.execute(sa.delete(Membership).where(Membership.user_id == user.id))
+    elif scenario == "deleted":
+        deal.deleted_at = FIXED_NOW
+    elif scenario == "mixed":
+        rule.recipients = [{"kind": "deal_assignee", "address": str(user.id),
+                            "recipient_id": str(user.id)}]
+    db.add_all([rule, event])
+    await db.commit()
+    handlers = RuntimeHandlers(now=lambda: FIXED_NOW)
+    job = claimed_job(
+        JOB_NOTIFICATION_EXPAND, {"outbox_event_id": str(event.id)}, workspace_id=workspace.id
+    )
+    await handlers.expand_notification(job)
+    await handlers.expand_notification(job)
+    items = list(await db.scalars(sa.select(NotificationDelivery)))
+    if scenario not in {"assigned", "reassigned", "reassigned_before_push"}:
+        assert not items
+        return
+    (delivery,) = items
+    assert delivery.recipient_id == user.id and delivery.recipient_address == str(user.id)
+    assert delivery.target_entity_id == deal.id
+    assert delivery.body == f"Новое сообщение {deal.id}"
+    # A rule edit must not relax the recipient policy on materialized events.
+    rule.recipients = [{"recipient_id": str(user.id), "address": str(user.id)}]
+    if scenario == "reassigned":
+        deal.assignee_id = None
+    if scenario == "reassigned_before_push":
+        await register_subscription(
+            db,
+            cipher=SecretCipher(b"t" * 32),
+            workspace_id=workspace.id,
+            user_id=user.id,
+            endpoint="https://push.example.com/test",
+            expiration_time=None,
+            p256dh="test",
+            auth="test",
+        )
+    await db.commit()
+
+    async def deliver(item: NotificationDelivery) -> None:
+        await handlers.deliver_notification(
+            claimed_job(
+                JOB_NOTIFICATION_DELIVER,
+                {"notification_delivery_id": str(item.id)},
+                workspace_id=workspace.id,
+            )
+        )
+        await db.refresh(item)
+
+    await deliver(delivery)
+    assert delivery.status == (
+        DeliveryStatus.failed if scenario == "reassigned" else DeliveryStatus.delivered
+    )
+    if scenario == "reassigned_before_push":
+        mirror = await db.scalar(
+            sa.select(NotificationDelivery).where(NotificationDelivery.channel == "web_push")
+        )
+        assert mirror
+        deal.assignee_id = None
+        await db.commit()
+        await deliver(mirror)
+        assert mirror.status == DeliveryStatus.failed
+        assert "inaccessible target" in (mirror.last_error or "")

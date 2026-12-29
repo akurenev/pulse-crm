@@ -43,7 +43,7 @@ from app.integrations.models import (
     NotificationTemplate,
     WebhookEndpoint,
 )
-from app.integrations.notifications import EMPLOYEE_RULE_CHANNELS
+from app.integrations.notifications import EMPLOYEE_RULE_CHANNELS, uses_deal_assignee
 from app.integrations.s3 import AttachmentStorage
 from app.integrations.secrets import SecretCipher
 from app.integrations.topic_models import SupportQueue
@@ -1436,7 +1436,15 @@ async def _validate_rule(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="client notifications always require consent",
         )
-    if audience is NotificationAudience.employee:
+    if recipients is None:
+        raise HTTPException(422, "notification recipients are required")
+    try:
+        dynamic = uses_deal_assignee(
+            recipients, audience=audience, channel=channel, event_type=event_type
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if audience is NotificationAudience.employee and not dynamic:
         if channel not in EMPLOYEE_RULE_CHANNELS:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

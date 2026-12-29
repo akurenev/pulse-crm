@@ -30,6 +30,34 @@ IN_APP_CHANNELS = frozenset({"in_app", "in_app_only"})
 EMPLOYEE_RULE_CHANNELS = IN_APP_CHANNELS | {"push"}
 
 
+# Persist the recipient policy in the existing event key. Rules can change or
+# disappear before a delayed notification or its push mirrors are dispatched.
+ASSIGNEE_SUFFIX = ":recipient:deal_assignee"
+
+
+def uses_deal_assignee(
+    recipients: list[dict[str, Any]],
+    *,
+    audience: NotificationAudience,
+    channel: str,
+    event_type: str,
+) -> bool:
+    if not any(isinstance(r, dict) and r.get("kind") == "deal_assignee" for r in recipients):
+        return False
+    if (
+        audience is not NotificationAudience.employee
+        or channel not in EMPLOYEE_RULE_CHANNELS
+        or event_type != "message.inbound.received"
+        or recipients != [{"kind": "deal_assignee"}]
+    ):
+        raise ValueError("invalid deal assignee notification rule")
+    return True
+
+
+def requires_deal_assignment(delivery: NotificationDelivery) -> bool:
+    return (delivery.dedupe_key or "").endswith(ASSIGNEE_SUFFIX)
+
+
 class NotificationConsentError(ValueError):
     pass
 

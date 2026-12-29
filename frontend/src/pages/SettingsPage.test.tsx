@@ -381,6 +381,62 @@ describe("SettingsPage pipeline routing", () => {
     });
   });
 
+  it.each(["in_app", "push", "in_app_only"])("round-trips the inbound deal assignee without a fixed address for %s", async (channel) => {
+    const user = userEvent.setup();
+    const onCreated = vi.fn();
+    const props = { pipelines: routingPipelines, currentUserId: "user-test", availableUsers: workspaceUsers, onCancel: vi.fn(), onCreated };
+    const view = renderEditor(<NotificationEditor {...props} />);
+
+    expect(screen.queryByRole("option", { name: "Ответственный по сделке" })).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("Событие"), "message.inbound.received");
+    const employee = screen.getByLabelText("Сотрудник");
+    expect(employee).toHaveValue("user-test");
+    await user.selectOptions(employee, "Ответственный по сделке");
+    await user.selectOptions(screen.getByLabelText("Канал"), channel);
+    await user.type(screen.getByLabelText("Название правила"), "Входящие по сделке");
+    await user.click(screen.getByRole("button", { name: "Создать правило" }));
+
+    const [rule, template] = onCreated.mock.calls[0];
+    expect(rule).toMatchObject({ audience: "employee", event_type: "message.inbound.received", channel });
+    expect(rule.recipients).toEqual([{ kind: "deal_assignee" }]);
+    view.unmount();
+
+    renderEditor(<NotificationEditor {...props} rule={rule} template={template} />);
+    expect(screen.getByLabelText("Сотрудник")).toHaveDisplayValue("Ответственный по сделке");
+    await user.type(screen.getByLabelText("Название правила"), " (изменено)");
+    await user.click(screen.getByRole("button", { name: "Сохранить правило" }));
+    expect(onCreated.mock.calls[1][0].recipients).toEqual([{ kind: "deal_assignee" }]);
+  });
+
+  it("requires an explicit employee after leaving the inbound rule and preserves a fixed recipient", async () => {
+    const user = userEvent.setup();
+    const onCreated = vi.fn();
+    renderEditor(<NotificationEditor pipelines={routingPipelines} currentUserId="user-test" availableUsers={workspaceUsers} onCancel={vi.fn()} onCreated={onCreated} />);
+
+    await user.type(screen.getByLabelText("Название правила"), "Входящие");
+    const event = screen.getByLabelText("Событие");
+    await user.selectOptions(event, "message.inbound.received");
+    await user.selectOptions(screen.getByLabelText("Сотрудник"), "Ответственный по сделке");
+    await user.selectOptions(screen.getByLabelText("Получатель"), "client");
+    expect(screen.queryByRole("option", { name: "Ответственный по сделке" })).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("Получатель"), "employee");
+    const employee = screen.getByLabelText("Сотрудник");
+    expect(employee).toBeInvalid();
+    await user.selectOptions(employee, "Ответственный по сделке");
+    await user.selectOptions(event, "deal.created");
+    expect(screen.queryByRole("option", { name: "Ответственный по сделке" })).not.toBeInTheDocument();
+    expect(employee).toHaveDisplayValue("Выберите сотрудника");
+    expect(employee).toBeInvalid();
+    await user.click(screen.getByRole("button", { name: "Создать правило" }));
+    expect(onCreated).not.toHaveBeenCalled();
+
+    await user.selectOptions(employee, "employee-b");
+    await user.selectOptions(event, "message.inbound.received");
+    expect(employee).toHaveValue("employee-b");
+    await user.click(screen.getByRole("button", { name: "Создать правило" }));
+    expect(onCreated.mock.calls[0][0].recipients).toEqual([{ address: "employee-b", recipient_id: "employee-b" }]);
+  });
+
   it("updates the existing template when editing notification text", async () => {
     const user = userEvent.setup();
     const onSaved = vi.fn();
