@@ -25,23 +25,35 @@ never included in exceptions or logs.
 from __future__ import annotations
 
 import asyncio
+import base64
 import imaplib
 import json
+import logging
+import re
 import smtplib
 import ssl
-from collections.abc import Callable, Mapping
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from email.utils import make_msgid
 from typing import Any, TypeVar, cast
-from urllib.parse import quote, urlparse
 
 import httpx
 
+from app.config import get_settings
 from app.integrations.channels.base import AdapterHealth, ChannelAdapter, OutboundAttachment
 from app.integrations.channels.email import EmailAdapter, EmailEnvelope
-from app.integrations.channels.max import MaxAdapter
+from app.integrations.channels.max import (
+    MAX_UPDATES,
+    MaxAdapter,
+    MaxAttachmentBlocked,
+    MaxAttachmentExpired,
+    MaxBotInfo,
+)
 from app.integrations.channels.telegram import TelegramAdapter
 from app.integrations.models import ChannelConnection, ChannelKind
 from app.integrations.secrets import SecretCipher, SecretCipherError
@@ -251,18 +263,72 @@ class TelegramHTTPTransport:
         return AdapterHealth(healthy=True)
 
 
-class MaxHTTPTransport:
-    """MAX Bot API transport using the required raw Authorization token header."""
+class MaxDeliveryRejected(ChannelTransportError):
+    """A failure known to have occurred before MAX accepted the message."""
 
-    def __init__(self, access_token: str, client: httpx.AsyncClient) -> None:
-        if not access_token:
-            raise ValueError("MAX access token must not be empty")
+    def __init__(self, detail: str, *, retryable: bool = False) -> None:
+        super().__init__(detail)
+        self.retryable = retryable
+        self.upload_receipt: str | None = None
+
+
+# httpx logs even signed URLs and callback IDs at INFO. Suppress its request
+# line only inside a MAX operation, including in concurrent background jobs.
+_max_request = ContextVar("max_request", default=False)
+logging.getLogger("httpx").addFilter(lambda _: not _max_request.get())
+
+
+@contextmanager
+def _private_request() -> Iterator[None]:
+    token = _max_request.set(True)
+    try:
+        yield
+    finally:
+        _max_request.reset(token)
+
+
+class _MaxThrottle:
+    """Shared across all short-lived adapters in the single-process job runner."""
+
+    def __init__(self) -> None:
+        self._next_api = 0.0
+        self._dialogs: dict[str, float] = {}
+
+    async def wait(self, dialog: str | None = None) -> None:
+        now = time.monotonic()
+        # Reserve the slot before yielding, so simultaneous workers cannot race.
+        if dialog:
+            self._dialogs = {key: t for key, t in self._dialogs.items() if t > now}
+            start = max(now, self._dialogs.get(dialog, 0.0))
+            self._dialogs[dialog] = start + 0.5
+            if start > now:
+                await asyncio.sleep(start - now)
+                now = time.monotonic()
+        start = max(now, self._next_api)
+        self._next_api = start + 1 / 30
+        if start > now:
+            await asyncio.sleep(start - now)
+
+
+class MaxHTTPTransport:
+    """Only the API origin receives Authorization. Signed CDN links stay private."""
+
+    def __init__(
+        self,
+        access_token: str,
+        client: httpx.AsyncClient,
+        *,
+        media_hosts: tuple[str, ...] = (),
+        throttle: _MaxThrottle | None = None,
+        cipher: SecretCipher | None = None,
+    ) -> None:
+        if not access_token or not access_token.isascii() or not access_token.isprintable():
+            raise ValueError("invalid MAX access token")
         self._access_token = access_token
         self._client = client
-
-    @property
-    def _headers(self) -> Mapping[str, str]:
-        return {"Authorization": self._access_token}
+        self._media_hosts = media_hosts
+        self._throttle = throttle or _MaxThrottle()
+        self._cipher = cipher
 
     async def _request_json(
         self,
@@ -271,18 +337,79 @@ class MaxHTTPTransport:
         *,
         params: Mapping[str, Any] | None = None,
         json_body: Mapping[str, Any] | None = None,
+        dialog: str | None = None,
     ) -> Mapping[str, Any]:
+        await self._throttle.wait(dialog)
         try:
-            response = await self._client.request(
-                method,
-                f"{MAX_API_ROOT}{path}",
-                headers=self._headers,
-                params=params,
-                json=json_body,
-            )
-        except httpx.HTTPError:
+            with _private_request():
+                response = await self._client.request(
+                    method,
+                    f"{MAX_API_ROOT}{path}",
+                    headers={"Authorization": self._access_token},
+                    params=params,
+                    json=json_body,
+                    follow_redirects=False,
+                )
+        except (httpx.HTTPError, httpx.InvalidURL):
             raise ChannelTransportError("MAX API request failed") from None
-        return _json_object(response, provider="MAX")
+        # Never retry 5xx, an invalid response or a network timeout on POST /messages
+        # automatically. MAX might already have recorded the outgoing message.
+        if path == "/messages" and 400 <= response.status_code < 500:
+            try:
+                error = response.json()
+            except ValueError:
+                error = None
+            if isinstance(error, dict) and error.get("code") == "attachment.not.ready":
+                raise MaxDeliveryRejected("MAX attachment is processing", retryable=True)
+            if response.status_code != 408:
+                raise MaxDeliveryRejected(
+                    "MAX rejected message", retryable=response.status_code == 429
+                )
+        payload = _json_object(response, provider="MAX")
+        if payload.get("success") is False or payload.get("code"):
+            if path == "/messages":
+                raise MaxDeliveryRejected(
+                    "MAX rejected message", retryable=payload.get("code") == "attachment.not.ready"
+                )
+            raise ChannelTransportError("MAX rejected request")
+        return payload
+
+    async def inspect_bot(self, url: str, secret: str | None) -> MaxBotInfo:
+        bot = await self._request_json("GET", "/me")
+        if not str(bot.get("user_id")).isdigit() or bot.get("is_bot") is False:
+            raise ChannelTransportError("MAX API returned an invalid bot")
+        if secret is not None:
+            created = await self._request_json(
+                "POST",
+                "/subscriptions",
+                json_body={"url": url, "secret": secret, "update_types": list(MAX_UPDATES)},
+            )
+            if created.get("success") is not True:
+                raise ChannelTransportError("MAX failed to create subscription")
+        response = await self._request_json("GET", "/subscriptions")
+        subscriptions = response.get("subscriptions")
+        if not isinstance(subscriptions, list):
+            raise ChannelTransportError("MAX returned invalid subscriptions")
+        subscribed = any(
+            isinstance(item, dict)
+            and item.get("url") == url
+            and (
+                item.get("update_types") is None
+                or (
+                    isinstance(item["update_types"], list)
+                    and all(k in item["update_types"] for k in MAX_UPDATES)
+                )
+            )
+            for item in subscriptions
+        )
+        username = bot.get("username")
+        foreign = any(isinstance(item, dict) and item.get("url") != url for item in subscriptions)
+        return MaxBotInfo(
+            str(bot["user_id"]),
+            username if isinstance(username, str) else None,
+            subscribed,
+            foreign,
+        )
 
     async def send_message(
         self,
@@ -291,87 +418,168 @@ class MaxHTTPTransport:
         text: str,
         reply_to_message_id: str | None,
         attachments: tuple[OutboundAttachment, ...] = (),
+        user_id: str | None = None,
+        buttons: list[list[dict[str, Any]]] | None = None,
+        callback_id: str | None = None,
+        upload_receipt: str | None = None,
     ) -> tuple[str, datetime]:
-        body: dict[str, Any] = {"text": text}
+        if len(text) > 4000:
+            raise MaxDeliveryRejected("MAX text exceeds 4000 characters")
+        if callback_id:
+            try:
+                await self._request_json(
+                    "POST",
+                    "/answers",
+                    params={"callback_id": callback_id},
+                    json_body={"notification": "Выбор принят"},
+                )
+            except ChannelTransportError:
+                # Expired button notifications do not invalidate the actual reply.
+                pass
+        body: dict[str, Any] = {"text": text or None}
         if reply_to_message_id is not None:
             body["link"] = {"type": "reply", "mid": reply_to_message_id}
+        target = {"user_id": user_id} if user_id else {"chat_id": chat_id}
+        media: list[dict[str, Any]] = []
+        aad = f"max:uploads:{user_id or chat_id}".encode()
         if attachments:
-            body["attachments"] = [
-                await self._upload_attachment(attachment) for attachment in attachments
-            ]
-        payload = await self._request_json(
-            "POST",
-            "/messages",
-            params={"chat_id": chat_id},
-            json_body=body,
-        )
+            if (
+                user_id
+                and len(attachments) > 1
+                and any(item.content_type not in MAX_IMAGE_TYPES for item in attachments)
+            ):
+                raise MaxDeliveryRejected("MAX supports one document per message")
+            if len(attachments) + int(bool(buttons)) > 12:
+                raise MaxDeliveryRejected("MAX attachment count exceeded")
+            try:
+                if upload_receipt and self._cipher:
+                    saved = self._cipher.decrypt(
+                        base64.b64decode(upload_receipt, validate=True), associated_data=aad
+                    )
+                    media = json.loads(saved)
+                else:
+                    media = [await self._upload_attachment(item) for item in attachments]
+            except (ChannelTransportError, ValueError) as exc:
+                raise MaxDeliveryRejected(
+                    "MAX API request failed", retryable=isinstance(exc, ChannelTransportError)
+                ) from None
+        if media or buttons:
+            body["attachments"] = list(media)
+            if buttons:
+                body["attachments"].append(
+                    {"type": "inline_keyboard", "payload": {"buttons": buttons}}
+                )
+        try:
+            payload = await self._request_json(
+                "POST", "/messages", params=target, json_body=body, dialog=user_id or chat_id
+            )
+        except MaxDeliveryRejected as exc:
+            if exc.retryable and media and self._cipher:
+                # Retrying freshly uploaded bytes repeatedly restarts provider processing.
+                receipt = self._cipher.encrypt(json.dumps(media), associated_data=aad)
+                exc.upload_receipt = base64.b64encode(receipt).decode("ascii")
+            raise
         message = payload.get("message")
         if not isinstance(message, Mapping):
             raise ChannelTransportError("MAX API returned an invalid message")
         body_value = message.get("body")
         message_body = body_value if isinstance(body_value, Mapping) else {}
-        message_id = (
-            message.get("mid")
-            or message.get("message_id")
-            or message.get("id")
-            or message_body.get("mid")
-        )
-        if not isinstance(message_id, (str, int)):
+        mid = message_body.get("mid")
+        if not isinstance(mid, str) or not mid:
             raise ChannelTransportError("MAX API returned an invalid message")
-        return str(message_id), _utc_from_unix(message.get("timestamp"), milliseconds=True)
+        return str(mid), _utc_from_unix(message.get("timestamp"), milliseconds=True)
 
     async def _upload_attachment(self, attachment: OutboundAttachment) -> dict[str, Any]:
         upload_type = "image" if attachment.content_type in MAX_IMAGE_TYPES else "file"
         slot = await self._request_json("POST", "/uploads", params={"type": upload_type})
         upload_url = slot.get("url")
-        if not isinstance(upload_url, str) or not _is_allowed_max_upload_url(upload_url):
+        if not isinstance(upload_url, str) or not _is_allowed_max_url(
+            upload_url, self._media_hosts
+        ):
             raise ChannelTransportError("MAX API returned an invalid upload URL")
         try:
-            response = await self._client.post(
-                upload_url,
-                files={
-                    "data": (
-                        attachment.filename,
-                        attachment.content,
-                        attachment.content_type,
-                    )
-                },
-            )
-        except httpx.HTTPError:
+            with _private_request():
+                response = await self._client.post(
+                    upload_url,
+                    files={
+                        "data": (attachment.filename, attachment.content, attachment.content_type)
+                    },
+                    follow_redirects=False,
+                )
+        except (httpx.HTTPError, httpx.InvalidURL):
             raise ChannelTransportError("MAX attachment upload failed") from None
         uploaded = _json_object(response, provider="MAX")
         token = uploaded.get("token") or slot.get("token")
+        photos = uploaded.get("photos")
+        if upload_type == "image" and not token and isinstance(photos, Mapping):
+            token = next(
+                (p["token"] for p in photos.values() if isinstance(p, dict) and p.get("token")),
+                None,
+            )
         if not isinstance(token, str) or not token:
             raise ChannelTransportError("MAX API returned an invalid attachment token")
         return {"type": upload_type, "payload": {"token": token}}
 
+    async def get_message_body(self, mid: str) -> Mapping[str, Any]:
+        response = await self._request_json("GET", "/messages", params={"message_ids": mid})
+        items = response.get("messages")
+        if isinstance(items, list):
+            for item in items:
+                body = item.get("body") if isinstance(item, dict) else None
+                if isinstance(body, dict) and body.get("mid") == mid:
+                    return body
+        raise ChannelTransportError("MAX message is no longer available")
+
     async def download_file(self, file_id: str) -> bytes:
-        """Download a MAX URL, or resolve a video token through ``/videos``.
-
-        MAX exposes URLs in inbound attachment payloads and resolves video
-        tokens through ``GET /videos/{token}``.  Arbitrary redirect targets are
-        refused; only HTTPS URLs returned by MAX are followed.
-        """
-
-        download_url = file_id if _is_https_url(file_id) else None
-        if download_url is None:
-            payload = await self._request_json("GET", f"/videos/{quote(file_id, safe='')}")
+        if re.fullmatch(r"[A-Za-z0-9_-]+", file_id):
+            payload = await self._request_json("GET", f"/videos/{file_id}")
             urls = payload.get("urls")
-            if isinstance(urls, Mapping):
-                for key in ("download", "mp4", "url", "external"):
-                    candidate = urls.get(key)
-                    if isinstance(candidate, str) and _is_https_url(candidate):
-                        download_url = candidate
-                        break
-        if download_url is None:
-            raise ChannelTransportError("MAX attachment has no HTTPS download URL")
+            if not isinstance(urls, Mapping):
+                raise ChannelTransportError("MAX video unavailable")
+            for key in (
+                "mp4_480",
+                "mp4_360",
+                "mp4_720",
+                "mp4_240",
+                "mp4_144",
+                "mp4_1080",
+                "download",
+                "mp4",
+                "url",
+            ):
+                if isinstance(urls.get(key), str) and urls[key]:
+                    file_id = urls[key]
+                    break
+            else:
+                raise ChannelTransportError("MAX video unavailable")
+        if not _is_allowed_max_url(file_id, self._media_hosts):
+            raise MaxAttachmentBlocked("untrusted MAX attachment URL")
         try:
-            # MAX download URLs are commonly signed CDN URLs. Never forward the
-            # bot token away from the API origin.
-            response = await self._client.get(download_url)
-        except httpx.HTTPError:
+            with _private_request():
+                async with self._client.stream(
+                    "GET", file_id, follow_redirects=False, headers={"Accept-Encoding": "identity"}
+                ) as response:
+                    if response.is_redirect:
+                        raise MaxAttachmentBlocked("MAX media redirects are forbidden")
+                    if response.status_code in (401, 403, 404, 410):
+                        raise MaxAttachmentExpired("MAX download link expired")
+                    response.raise_for_status()
+                    size = int(response.headers.get("content-length", "0"))
+                    if (
+                        size > MAX_ATTACHMENT_BYTES
+                        or response.headers.get("content-encoding", "identity") != "identity"
+                    ):
+                        raise MaxAttachmentBlocked("MAX media exceeds download policy")
+                    content = bytearray()
+                    async for chunk in response.aiter_bytes(chunk_size=65536):
+                        if len(content) + len(chunk) > MAX_ATTACHMENT_BYTES:
+                            raise MaxAttachmentBlocked("MAX media is too large")
+                        content.extend(chunk)
+                    return bytes(content)
+        except MaxAttachmentBlocked:
+            raise
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
             raise ChannelTransportError("MAX attachment download failed") from None
-        return await _response_bytes(response, provider="MAX")
 
     async def healthcheck(self) -> AdapterHealth:
         try:
@@ -383,19 +591,17 @@ class MaxHTTPTransport:
         return AdapterHealth(healthy=True)
 
 
-def _is_https_url(value: str) -> bool:
-    parsed = urlparse(value)
-    return parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None
-
-
-def _is_allowed_max_upload_url(value: str) -> bool:
-    parsed = urlparse(value)
-    hostname = (parsed.hostname or "").casefold()
+def _is_allowed_max_url(value: str, media_hosts: tuple[str, ...]) -> bool:
+    try:
+        parsed = httpx.URL(value)
+    except httpx.InvalidURL:
+        return False
     return (
         parsed.scheme == "https"
-        and parsed.username is None
-        and parsed.password is None
-        and any(hostname.endswith(suffix) for suffix in MAX_UPLOAD_HOST_SUFFIXES)
+        and parsed.port in (None, 443)
+        and not parsed.userinfo
+        and not parsed.fragment
+        and (parsed.host.endswith(MAX_UPLOAD_HOST_SUFFIXES) or parsed.host in media_hosts)
     )
 
 
@@ -695,6 +901,7 @@ class ChannelAdapterFactory:
         http_timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     ) -> None:
         self._cipher = cipher
+        self._max_throttle = _MaxThrottle()
         self._handoff = blocking_handoff or BoundedThreadHandoff()
         self._owns_http_client = http_client is None
         self._http_client = http_client or httpx.AsyncClient(
@@ -720,7 +927,18 @@ class ChannelAdapterFactory:
         if kind == ChannelKind.max.value:
             token = _required_string(config, "access_token", "token")
             webhook_secret = _required_string(config, "webhook_secret")
-            return MaxAdapter(webhook_secret, MaxHTTPTransport(token, self._http_client))
+            return MaxAdapter(
+                webhook_secret,
+                MaxHTTPTransport(
+                    token,
+                    self._http_client,
+                    media_hosts=tuple(get_settings().max_media_hosts),
+                    throttle=self._max_throttle,
+                    cipher=self._cipher,
+                ),
+                connection_id=connection.id,
+                cipher=self._cipher,
+            )
         if kind == ChannelKind.email.value:
             smtp_config = _smtp_config(_section(config, "smtp"))
             return EmailAdapter(SMTPTransport(smtp_config, self._handoff))

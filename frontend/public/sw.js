@@ -28,7 +28,7 @@ self.addEventListener("push", (event) => {
   event.waitUntil(self.registration.showNotification(title, options));
 });
 
-const APP_PATHS = new Set(["/", "/deals", "/tasks", "/contacts", "/mail", "/activity", "/settings"]);
+const APP_PATHS = new Set(["/", "/deals", "/tasks", "/contacts", "/mail", "/dialogs", "/support", "/activity", "/settings"]);
 const ENTITY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 function applicationRootUrl() {
@@ -69,8 +69,8 @@ function internalNotificationUrl(candidate) {
 
   const pathname = parsed.pathname.length > 1 ? parsed.pathname.replace(/\/$/, "") : parsed.pathname;
   if (!APP_PATHS.has(pathname)) return applicationRootUrl();
-  if (pathname === "/deals" || pathname === "/tasks") {
-    const key = pathname === "/deals" ? "deal" : "task";
+  const key = { "/deals": "deal", "/tasks": "task", "/dialogs": "topic", "/support": "ticket" }[pathname];
+  if (key) {
     const id = parsed.searchParams.get(key);
     if (id && ENTITY_ID_PATTERN.test(id)) {
       return new URL(`${pathname}?${key}=${encodeURIComponent(id)}`, self.location.origin).href;

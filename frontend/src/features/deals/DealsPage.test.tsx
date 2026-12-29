@@ -8,6 +8,7 @@ import type { ComponentProps } from "react";
 
 import { initialDeals, pipeline as demoPipeline, users as demoUsers } from "../../data/demo";
 import { ApiError } from "../../lib/api";
+import { AuthProvider } from "../../state/auth-store";
 import { CrmProvider } from "../../state/crm-store";
 import { DealDrawer } from "./DealDrawer";
 import { DealsPage } from "./DealsPage";
@@ -32,10 +33,12 @@ function renderPage(initialEntry = "/deals", providerProps: Partial<ComponentPro
   return render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={[initialEntry]}>
-        <CrmProvider {...providerProps}>
-          <DealsPage />
-          <LocationProbe />
-        </CrmProvider>
+        <AuthProvider>
+          <CrmProvider {...providerProps}>
+            <DealsPage />
+            <LocationProbe />
+          </CrmProvider>
+        </AuthProvider>
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -411,11 +414,11 @@ describe("DealsPage", () => {
     expect(within(dialog).getByText("84 000 ₽")).toBeInTheDocument();
 
     await user.click(within(dialog).getByRole("tab", { name: /Переписка/ }));
-    const input = within(dialog).getByPlaceholderText("Написать сообщение");
+    const input = await within(dialog).findByPlaceholderText(/Написать сообщение в MAX/);
     await user.type(input, "Предложение готово");
     fireEvent.submit(input.closest("form")!);
 
-    expect(within(dialog).getByText("Предложение готово")).toBeInTheDocument();
+    expect(await within(dialog).findByText("Предложение готово")).toBeInTheDocument();
   });
 
   it("separates deal details, custom fields, tasks, messages and history", async () => {

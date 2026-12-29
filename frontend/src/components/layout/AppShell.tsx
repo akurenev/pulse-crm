@@ -8,7 +8,9 @@ import {
   CheckSquare2,
   ChevronLeft,
   ChevronRight,
+  Headset,
   Home,
+  MessagesSquare,
   LogOut,
   Mail,
   Menu,
@@ -21,7 +23,9 @@ import {
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent } from "react";
 
+import { useSummary } from "../../features/max/model";
 import { users } from "../../data/demo";
+import { safeEntityId } from "../../lib/deep-links";
 import { isAndroidClient } from "../../lib/android-push";
 import { api, remoteEnabled } from "../../lib/api";
 import { useAuth } from "../../state/auth-store";
@@ -42,6 +46,8 @@ const navigation = [
   { to: "/contacts", label: "Клиенты", icon: Users },
   { to: "/tasks", label: "Задачи", icon: CheckSquare2 },
   { to: "/mail", label: "Почта", icon: Mail },
+  { to: "/dialogs", label: "Диалоги", icon: MessagesSquare, desktopOnly: true },
+  { to: "/support", label: "Поддержка", icon: Headset, desktopOnly: true },
   { to: "/activity", label: "Активность", icon: Activity, desktopOnly: true },
   { to: "/settings", label: "Настройки", icon: Settings, desktopOnly: true },
 ];
@@ -56,6 +62,8 @@ const realtimeEventTypes = [
   "message.inbound.received",
   "message.outbound.queued",
   "message.outbound.sent",
+  "topic.updated",
+  "ticket.updated",
   "task.created",
   "task.updated",
   "task.deleted",
@@ -83,13 +91,38 @@ function serverMenuBridge() {
   return isAndroidClient() && typeof bridge?.postMessage === "function" ? bridge : undefined;
 }
 
+function useNavigation() {
+  const { session } = useAuth();
+  const summary = useSummary();
+  const available = summary.isError ? undefined : summary.data;
+  return navigation.filter(({ to }) => {
+    if (to === "/settings") return session?.user.role === "owner" || session?.user.role === "admin";
+    if (to === "/dialogs") return available?.dialogs;
+    if (to === "/support") return available?.support;
+    return true;
+  }).map((item) => ({ ...item, count: item.to === "/dialogs" ? available?.review : item.to === "/support" ? available?.unassigned : 0 }));
+}
+
+export function MorePage() {
+  const links = useNavigation();
+  return <nav className="page more-menu" aria-label="Другие разделы">
+    <h1>Ещё</h1>
+    {links.filter((item) => item.desktopOnly).map(({ to, label, icon: Icon, count }) => (
+      <NavLink key={to} to={to}><Icon size={19} />{label}
+        {count ? <span className="nav-count">{count}</span> : null}<ChevronRight size={16} />
+      </NavLink>
+    ))}
+  </nav>;
+}
+
 export function AppShell() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [accessEpoch, setAccessEpoch] = useState(0);
   const { session, logout, refreshSession } = useAuth();
   const androidPush = useAndroidPush(session ? `${session.workspace.id}:${session.user.id}` : "");
   const navigate = useNavigate();
   const location = useLocation();
-  const canManageSettings = session?.user.role === "owner" || session?.user.role === "admin";
+  const links = useNavigation();
   const name = session?.user.full_name ?? users.ak.name;
   const currentUser: UserSummary = {
     id: session?.user.id ?? users.ak.id,
@@ -101,8 +134,13 @@ export function AppShell() {
     ? `${session.workspace.id}:${session.user.id}:${session.user.role}`
     : "anonymous";
   const mobileTitle = navigation.find((item) => item.to === location.pathname)?.label
-    ?? (location.pathname === "/settings" ? "Настройки" : "Pulse CRM");
+    ?? (location.pathname === "/more" ? "" : "Pulse CRM");
   useRealtimeRefresh(refreshSession);
+  useEffect(() => {
+    const clearSensitiveDrafts = () => setAccessEpoch((n) => n + 1);
+    window.addEventListener("pulse:access-changed", clearSensitiveDrafts);
+    return () => window.removeEventListener("pulse:access-changed", clearSensitiveDrafts);
+  }, []);
   useEffect(() => {
     // Keep the native address visible until the authenticated menu is mounted.
     const bridge = serverMenuBridge();
@@ -117,10 +155,10 @@ export function AppShell() {
       <aside className="sidebar">
         <BrandMark />
         <nav className="sidebar__nav" aria-label="Основная навигация">
-          {navigation.filter((item) => item.to !== "/settings" || canManageSettings).map(({ to, label, icon: Icon, end }) => (
-            <NavLink key={to} to={to} end={end} className={({ isActive }) => `nav-item${isActive ? " nav-item--active" : ""}`}>
+          {links.map(({ to, label, icon: Icon, end, count }) => (
+            <NavLink key={to} to={to} end={end} aria-label={label} title={label} className={({ isActive }) => `nav-item${isActive ? " nav-item--active" : ""}`}>
               <Icon size={20} strokeWidth={1.8} aria-hidden="true" />
-              <span>{label}</span>
+              <span>{label}</span>{count ? <span className="nav-count">{count}</span> : null}
             </NavLink>
           ))}
         </nav>
@@ -144,7 +182,7 @@ export function AppShell() {
       </header>
 
       <main className="app-content">
-        <Outlet />
+        <Outlet key={location.pathname === "/dialogs" || location.pathname === "/support" ? accessEpoch : undefined} />
       </main>
 
       <nav className="bottom-nav" aria-label="Мобильная навигация">
@@ -154,7 +192,7 @@ export function AppShell() {
             <span>{label}</span>
           </NavLink>
         ))}
-        <NavLink to={canManageSettings ? "/settings" : "/activity"} className={({ isActive }) => `bottom-nav__item${isActive ? " bottom-nav__item--active" : ""}`}>
+        <NavLink to="/more" className={({ isActive }) => `bottom-nav__item${isActive || links.some((item) => item.desktopOnly && item.to === location.pathname) ? " bottom-nav__item--active" : ""}`}>
           <Menu size={22} strokeWidth={1.8} aria-hidden="true" />
           <span>Ещё</span>
         </NavLink>
@@ -187,6 +225,7 @@ function focusNotificationControl(event: KeyboardEvent<HTMLDivElement>) {
 }
 
 function NotificationCenter({ size, androidPush }: { size: number; androidPush: AndroidPushControl | null }) {
+  const navigate = useNavigate();
   const notificationsQuery = useQuery({
     queryKey: ["notifications"],
     queryFn: () => api.get<ApiInAppNotification[]>("/notifications?limit=20"),
@@ -205,7 +244,12 @@ function NotificationCenter({ size, androidPush }: { size: number; androidPush: 
           {androidPush ? <AndroidPushSettings control={androidPush} /> : <PushNotificationSettings />}
           <div>
             {notifications.map((notification) => (
-              <DropdownMenu.Item key={notification.id} className="notification-menu__item">
+              <DropdownMenu.Item key={notification.id} className="notification-menu__item" onSelect={() => {
+                const id = safeEntityId(notification.target_entity_id);
+                if (!id) return;
+                if (notification.target_entity_type === "topic") navigate("/dialogs?topic=" + id);
+                if (notification.target_entity_type === "ticket") navigate("/support?ticket=" + id);
+              }}>
                 <span className="notification-menu__dot" />
                 <span><strong>{notification.subject ?? "Pulse CRM"}</strong><small>{notification.body}</small><time>{new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" }).format(new Date(notification.delivered_at))}</time></span>
               </DropdownMenu.Item>

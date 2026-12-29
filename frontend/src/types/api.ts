@@ -408,6 +408,8 @@ export interface ApiBackgroundJob {
 }
 
 export interface ApiInAppNotification {
+  target_entity_type?: string | null;
+  target_entity_id?: string | null;
   id: string;
   subject: string | null;
   body: string;

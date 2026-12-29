@@ -12,6 +12,7 @@ import {
   Database,
   FileText,
   Globe2,
+  Headset,
   Mail,
   MessageCircle,
   Pause,
@@ -34,6 +35,7 @@ import {
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 
 import AndroidRelease from "../components/AndroidRelease";
+import { MaxEditor, QueueSettings } from "../features/max/Settings";
 import { Button } from "../components/Button";
 import { contacts as demoContacts } from "../data/demo";
 import { ApiError, api, remoteEnabled } from "../lib/api";
@@ -75,7 +77,7 @@ const DEMO_NOW = "2026-08-28T08:00:00+05:00";
 const demoChannels: ApiChannelConnection[] = [
   { id: "demo-email", kind: "email", name: "Общая почта", status: "active", settings: { address: "sales@example.com" }, default_pipeline_id: "pipeline-repeat-sales", default_stage_id: "new", default_assignee_id: null, has_credentials: true, last_healthcheck_at: DEMO_NOW, last_error: null, version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW },
   { id: "demo-telegram", kind: "telegram", name: "Telegram", status: "active", settings: { username: "@pulse_sales_bot" }, default_pipeline_id: "pipeline-repeat-sales", default_stage_id: "new", default_assignee_id: null, has_credentials: true, last_healthcheck_at: DEMO_NOW, last_error: null, version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW },
-  { id: "demo-max", kind: "max", name: "MAX", status: "degraded", settings: { bot_name: "Pulse Sales" }, default_pipeline_id: "pipeline-repeat-sales", default_stage_id: "new", default_assignee_id: null, has_credentials: false, last_healthcheck_at: null, last_error: "Добавьте токен бота", version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW },
+  { id: "demo-max", kind: "max", name: "MAX", status: "active", settings: { max_mode: "mixed", max_queue_id: "help", max_asr_enabled: true, max_asr_minutes: 10 }, default_pipeline_id: "pipeline-repeat-sales", default_stage_id: "new", default_assignee_id: "user-ak", has_credentials: true, last_healthcheck_at: null, last_error: null, version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW },
 ];
 
 const demoWebhooks: ApiWebhookEndpoint[] = [
@@ -148,6 +150,7 @@ export default function SettingsPage() {
           <Tabs.Trigger value="pipelines"><Settings2 size={18} /> Воронки и поля</Tabs.Trigger>
           <Tabs.Trigger value="users"><Users size={18} /> Пользователи</Tabs.Trigger>
           <Tabs.Trigger value="channels"><MessageCircle size={18} /> Каналы</Tabs.Trigger>
+          <Tabs.Trigger value="queues"><Headset size={18} /> Очереди поддержки</Tabs.Trigger>
           <Tabs.Trigger value="integrations"><Plug size={18} /> Интеграции</Tabs.Trigger>
           <Tabs.Trigger value="notifications"><ShieldCheck size={18} /> Оповещения</Tabs.Trigger>
           <Tabs.Trigger value="import"><Database size={18} /> Импорт</Tabs.Trigger>
@@ -157,6 +160,7 @@ export default function SettingsPage() {
           <Tabs.Content value="pipelines"><PipelinesPanel currentPipeline={pipeline} dealsCount={deals.length} /></Tabs.Content>
           <Tabs.Content value="users"><InviteUsersPanel /></Tabs.Content>
           <Tabs.Content value="channels"><ChannelsPanel pipelines={pipelines} currentPipelineId={pipeline.id} routingLoading={loading} /></Tabs.Content>
+          <Tabs.Content value="queues"><QueuePanel /></Tabs.Content>
           <Tabs.Content value="integrations">
             <SettingsHeading title="Интеграции" description="Подключения к внешним сервисам" />
             <DaDataSettings />
@@ -697,6 +701,11 @@ function routableStages(pipeline: Pipeline | undefined): Pipeline["stages"] {
   return pipeline?.stages.filter((stage) => stage.stageType !== "won" && stage.stageType !== "lost") ?? [];
 }
 
+function QueuePanel() {
+  const assignees = useAssignableUsers();
+  return <QueueSettings users={assignees.users} />;
+}
+
 function useAssignableUsers(availableUsers?: ApiUser[]) {
   const usersQuery = useQuery({
     queryKey: ["users"],
@@ -790,6 +799,9 @@ export function ChannelEditor({ channel, pipelines, defaultPipelineId, routingDi
       setSaving(false);
     }
   }
+  if (kind === "max") return <MaxEditor channel={channel} pipelines={pipelines} defaultPipelineId={defaultPipelineId}
+    users={assignees.users} setKind={(next) => { setKind(next); setCredentials(credentialsExample(next)); }}
+    onCancel={onCancel} onCreated={onCreated} onConflict={onConflict} />;
   return (
     <SettingsEditor id="channel-editor" title={editing ? `Изменение канала · ${channel?.name}` : "Подключение корпоративного канала"} icon={<Bot size={19} />} onCancel={onCancel}>
       <form onSubmit={(event) => void submit(event)}>

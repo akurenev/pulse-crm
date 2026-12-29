@@ -196,7 +196,8 @@ async def test_max_transport_resolves_video_token_without_leaking_auth_to_cdn() 
         return httpx.Response(200, content=b"video")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        content = await MaxHTTPTransport("max-token", client).download_file("video-token")
+        transport = MaxHTTPTransport("max-token", client, media_hosts=("cdn.test",))
+        content = await transport.download_file("video-token")
 
     assert content == b"video"
 

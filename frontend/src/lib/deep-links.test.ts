@@ -14,6 +14,9 @@ describe("deep links", () => {
       .toBe("/contacts?company=company_789");
     expect(normalizeInternalAppPath("/contacts?unused=true", origin)).toBe("/contacts");
     expect(normalizeInternalAppPath("/mail?ignored=true", origin)).toBe("/mail");
+    expect(normalizeInternalAppPath("/dialogs?topic=sale-1&ignored=true", origin)).toBe("/dialogs?topic=sale-1");
+    expect(normalizeInternalAppPath("/support?ticket=request-1&ignored=true", origin)).toBe("/support?ticket=request-1");
+    expect(normalizeInternalAppPath("/support?ticket=../api", origin)).toBe("/support");
   });
 
   it("rejects cross-origin, unknown and unsafe entity targets", () => {

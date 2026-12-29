@@ -11,6 +11,7 @@ from alembic import context
 from app import models  # noqa: F401
 from app.config import get_settings
 from app.db import Base
+from app.integrations import max_media_models, max_transport_models, topic_models  # noqa: F401
 from app.integrations import models as integration_models  # noqa: F401
 from app.mail import models as mail_models  # noqa: F401
 

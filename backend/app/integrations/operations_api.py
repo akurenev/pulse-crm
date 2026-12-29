@@ -17,6 +17,8 @@ from app.integrations.models import (
     PurchaseScheduleStatus,
 )
 from app.integrations.notifications import IN_APP_CHANNELS
+from app.integrations.topic_models import ConversationTopic, SupportTicket
+from app.integrations.topics import ticket_access, topic_access
 from app.models import (
     ActivityEvent,
     BackgroundJob,
@@ -83,6 +85,8 @@ class DeliveryRead(BaseModel):
 
 class InAppNotificationRead(BaseModel):
     id: uuid.UUID
+    target_entity_type: str | None = None
+    target_entity_id: uuid.UUID | None = None
     subject: str | None
     body: str
     delivered_at: datetime
@@ -146,11 +150,7 @@ async def dashboard(
             PurchaseSchedule.status == PurchaseScheduleStatus.active,
             PurchaseSchedule.scheduled_for >= now,
             PurchaseSchedule.scheduled_for <= now + timedelta(days=30),
-            *(
-                (PurchaseSchedule.assignee_id == context.user_id,)
-                if is_employee(context)
-                else ()
-            ),
+            *((PurchaseSchedule.assignee_id == context.user_id,) if is_employee(context) else ()),
         )
     )
     pipeline_rows = (
@@ -233,6 +233,32 @@ async def list_in_app_notifications(
         NotificationDelivery.status == DeliveryStatus.delivered,
         NotificationDelivery.delivered_at.is_not(None),
     )
+    review = sa.and_(
+        NotificationDelivery.target_entity_type == "topic",
+        NotificationDelivery.target_entity_id.in_(
+            sa.select(ConversationTopic.id).where(
+                ConversationTopic.kind == "review", topic_access(context)
+            )
+        ),
+    )
+    ticket = sa.and_(
+        NotificationDelivery.target_entity_type == "ticket",
+        NotificationDelivery.target_entity_id.in_(
+            sa.select(SupportTicket.id).where(
+                ticket_access(context.workspace_id, context.user_id, list_free=True)
+            )
+        ),
+    )
+    query = query.where(
+        sa.or_(
+            sa.and_(
+                NotificationDelivery.target_entity_type.is_distinct_from("ticket"),
+                NotificationDelivery.target_entity_type.is_distinct_from("topic"),
+            ),
+            ticket,
+            review,
+        )
+    )
     if is_employee(context):
         owned_deal = sa.exists(
             sa.select(Deal.id).where(
@@ -253,18 +279,20 @@ async def list_in_app_notifications(
             sa.or_(
                 sa.and_(NotificationDelivery.target_entity_type == "deal", owned_deal),
                 sa.and_(NotificationDelivery.target_entity_type == "task", owned_task),
+                ticket,
+                review,
             )
         )
     deliveries = list(
         (
-            await db.scalars(
-                query.order_by(NotificationDelivery.delivered_at.desc()).limit(limit)
-            )
+            await db.scalars(query.order_by(NotificationDelivery.delivered_at.desc()).limit(limit))
         ).all()
     )
     return [
         InAppNotificationRead(
             id=delivery.id,
+            target_entity_type=delivery.target_entity_type,
+            target_entity_id=delivery.target_entity_id,
             subject=delivery.subject,
             body=delivery.body,
             delivered_at=delivery.delivered_at,
@@ -311,7 +339,9 @@ async def list_notification_deliveries(
     limit: int = Query(default=100, ge=1, le=500),
 ) -> list[NotificationDelivery]:
     query = sa.select(NotificationDelivery).where(
-        NotificationDelivery.workspace_id == context.workspace_id
+        NotificationDelivery.workspace_id == context.workspace_id,
+        NotificationDelivery.target_entity_type.is_distinct_from("ticket"),
+        NotificationDelivery.target_entity_type.is_distinct_from("topic"),
     )
     if delivery_status is not None:
         query = query.where(NotificationDelivery.status == delivery_status)

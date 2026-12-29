@@ -173,6 +173,31 @@ async def notification_target_access_allowed(
     )
     if role is None:
         return False
+    if target_entity_type == "topic":
+        from app.integrations.topic_models import ConversationTopic
+        from app.integrations.topics import topic_scope
+
+        return bool(
+            await db.scalar(
+                sa.select(ConversationTopic.id).where(
+                    ConversationTopic.id == target_entity_id,
+                    ConversationTopic.kind == "review",
+                    topic_scope(workspace_id, recipient_id, role),
+                )
+            )
+        )
+    if target_entity_type == "ticket":
+        from app.integrations.topic_models import SupportTicket
+        from app.integrations.topics import ticket_access
+
+        return bool(
+            await db.scalar(
+                sa.select(SupportTicket.id).where(
+                    SupportTicket.id == target_entity_id,
+                    ticket_access(workspace_id, recipient_id, list_free=True),
+                )
+            )
+        )
     if role is not Role.employee:
         return True
     if target_entity_id is None:

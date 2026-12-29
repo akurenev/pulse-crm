@@ -146,6 +146,7 @@ async def upload_attachment(
         .join(Conversation, Conversation.id == Message.conversation_id)
         .where(
             Message.id == message_id,
+            Message.topic_id.is_(None),
             Message.workspace_id == context.workspace_id,
         )
     )
@@ -471,6 +472,7 @@ async def get_attachment(
         .join(Conversation, Conversation.id == Message.conversation_id)
         .where(
             Attachment.id == attachment_id,
+            Message.topic_id.is_(None),
             Attachment.workspace_id == context.workspace_id,
         )
     )
@@ -507,6 +509,7 @@ async def download_attachment(
         .join(Conversation, Conversation.id == Message.conversation_id)
         .where(
             Attachment.id == attachment_id,
+            Message.topic_id.is_(None),
             Attachment.workspace_id == context.workspace_id,
         )
     )

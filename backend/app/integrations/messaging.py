@@ -178,6 +178,7 @@ async def list_deal_messages(
         .join(Deal, Deal.id == Conversation.deal_id)
         .where(
             Message.workspace_id == workspace_id,
+            Message.topic_id.is_(None),
             Conversation.workspace_id == workspace_id,
             Conversation.deal_id == deal_id,
             ChannelConnection.workspace_id == workspace_id,

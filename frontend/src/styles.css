@@ -1695,3 +1695,15 @@ a {
 }
 .mail-move-select { min-width: 0; max-width: 135px; font-size: 11px; background: white; border: 1px solid var(--border); border-radius: 6px; padding: 5px; }
 @media (max-width: 640px) { .mail-move-select { max-width: 110px; } }
+
+.nav-count { margin-left: auto; padding: 1px 6px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 700; }
+.nav-item--active .nav-count { color: white; background: var(--accent); }
+.more-menu { display: grid; gap: 10px; max-width: 600px; }
+.more-menu h1 { font-weight: 720; font-size: 23px; margin-bottom: 12px; }
+.more-menu a { display: flex; gap: 14px; align-items: center; padding: 18px; font-weight: 600; background: var(--surface); border-radius: 10px; }
+.more-menu a svg:last-child { margin-left: auto; color: var(--muted); }
+.more-menu a .nav-count + svg { margin-left: 0; }
+.sidebar { overflow-y: auto; scrollbar-width: thin; }
+.nav-item:has(.nav-count) { gap: 8px; padding-right: 8px; }
+.nav-item > svg { flex-shrink: 0; }
+.nav-item .nav-count { padding-inline: 5px; }

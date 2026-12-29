@@ -19,6 +19,7 @@ from app.integrations.channels.base import (
     ChannelPayloadError,
     ChannelVerificationError,
 )
+from app.integrations.channels.max import MaxIgnoredUpdate, max_update_digest, seal_max_update
 from app.integrations.forms import (
     FormIdempotencyConflict,
     FormOriginError,
@@ -26,6 +27,7 @@ from app.integrations.forms import (
     FormSubmissionError,
     accept_form_submission,
 )
+from app.integrations.max_transport_models import MaxBotBinding
 from app.integrations.models import (
     ChannelConnection,
     ChannelKind,
@@ -103,10 +105,12 @@ async def _bounded_body(request: Request) -> bytes:
                 raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST) from exc
-    body = await request.body()
-    if len(body) > MAX_WEBHOOK_BODY_BYTES:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
-    return body
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_WEBHOOK_BODY_BYTES:
+            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+        body.extend(chunk)
+    return bytes(body)
 
 
 def _add_inbound_outbox(session: AsyncSession, event: InboundEvent) -> None:
@@ -190,6 +194,7 @@ async def provider_webhook(
     provider: ChannelKind,
     connection_id: uuid.UUID,
     request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_session),
 ) -> AcceptanceRead:
     if provider is ChannelKind.email:
@@ -208,7 +213,23 @@ async def provider_webhook(
     try:
         await adapter.verify(dict(request.headers), body)
         payload = decode_json_object(body)
+        if provider is ChannelKind.max and "max_encrypted" in payload:
+            raise ChannelPayloadError("invalid MAX update")
         normalized = adapter.normalize_inbound(payload)
+        if provider is ChannelKind.max and normalized.metadata.get("recipient_id"):
+            bound = await db.get(MaxBotBinding, connection.id)
+            if bound and normalized.metadata["recipient_id"] != bound.bot_user_id:
+                raise ChannelVerificationError("incorrect MAX bot recipient")
+        if (
+            provider is ChannelKind.max
+            and not connection.settings.get("max_mode")
+            and normalized.metadata.get("update_type") != "message_created"
+        ):
+            raise MaxIgnoredUpdate("legacy channel")
+    except MaxIgnoredUpdate:
+        # Acknowledge unsupported service events without creating a lead or causing retries.
+        response.status_code = status.HTTP_200_OK
+        return AcceptanceRead(accepted=False)
     except (ChannelVerificationError, WebhookVerificationError) as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
     except ChannelPayloadError as exc:
@@ -218,6 +239,11 @@ async def provider_webhook(
 
     digest = hashlib.sha256(body).hexdigest()
     provider_dedupe_key = hashlib.sha256(normalized.event_id.encode("utf-8")).hexdigest()
+    if provider is ChannelKind.max:
+        # Signed attachment URLs may change between deliveries of the same MAX event.
+        # Creation, each revision, removal and callback have distinct event keys.
+        digest = max_update_digest(normalized)
+        payload = seal_max_update(_secret_cipher(request), connection.id, body)
     try:
         acceptance = await accept_inbound_event(
             db,
@@ -233,10 +259,28 @@ async def provider_webhook(
             payload=payload,
         )
     except IdempotencyConflictError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        if provider is not ChannelKind.max:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        previous = await db.scalar(
+            sa.select(InboundEvent).where(
+                InboundEvent.workspace_id == connection.workspace_id,
+                InboundEvent.channel_connection_id == connection.id,
+                InboundEvent.external_event_id == normalized.event_id,
+            )
+        )
+        if not previous:
+            raise HTTPException(503, "MAX event unavailable") from None
+        # Previous releases compared the exact webhook bytes.
+        if previous.request_digest != hashlib.sha256(body).hexdigest():
+            connection.last_error = "Конфликт повторного события MAX. Проверьте канал."
+        await db.commit()
+        response.status_code = status.HTTP_200_OK
+        return AcceptanceRead(duplicate=True, event_id=previous.id)
     if acceptance.created:
         _add_inbound_outbox(db, acceptance.event)
     await db.commit()
+    if provider is ChannelKind.max:
+        response.status_code = status.HTTP_200_OK
     return AcceptanceRead(duplicate=not acceptance.created, event_id=acceptance.event.id)
 
 

@@ -28,6 +28,7 @@ from app.integrations.amocrm_live import (
 from app.integrations.android_push import load_android_push
 from app.integrations.channels.base import ChannelAdapter
 from app.integrations.dadata_bulk import DADATA_JOB_TYPE, make_dadata_handler
+from app.integrations.max_media_worker import max_media_registry
 from app.integrations.mcp_oauth import router as mcp_oauth_router
 from app.integrations.mcp_server import create_mcp_manager
 from app.integrations.models import ChannelConnection, ChannelKind, ConnectionStatus
@@ -132,7 +133,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     mail_transport = MailTransport()
     app.state.mail_transport = mail_transport
     mail_runtime = MailRuntime(
-        cipher=cipher, transport=mail_transport, storage=attachment_storage,
+        cipher=cipher,
+        transport=mail_transport,
+        storage=attachment_storage,
     )
     if settings.job_runner_enabled:
         web_push_sender = (
@@ -154,6 +157,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             android_push_sender=load_android_push(settings, http_client, cipher, SessionLocal),
             extra_handlers={
                 **mail_runtime.registry(),
+                **max_media_registry(
+                    storage=attachment_storage, adapter_factory=channel_factory.build
+                ),
                 DADATA_JOB_TYPE: make_dadata_handler(cipher, http_client),
                 AMO_IMPORT_JOB_TYPE: make_amo_import_handler(
                     cipher=cipher,

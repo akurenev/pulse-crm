@@ -17,9 +17,11 @@ from app.integrations.identity import IdentityNormalizationError, sync_contact_p
 from app.integrations.models import (
     ChannelConnection,
     ContactPoint,
+    Conversation,
     ExternalEntityMap,
     ExternalIdentity,
     Form,
+    Message,
     NotificationDelivery,
     NotificationRule,
     PurchaseSchedule,
@@ -27,6 +29,7 @@ from app.integrations.models import (
     WebhookEndpoint,
 )
 from app.integrations.purchases import create_purchase_schedule
+from app.integrations.topic_models import SupportTicket
 from app.models import (
     ActivityEvent,
     BackgroundJob,
@@ -916,6 +919,17 @@ async def delete_contact(
 
     deleted_at = datetime.now(UTC)
     contact.deleted_at = deleted_at
+    await db.execute(
+        sa.update(Conversation)
+        .where(
+            Conversation.workspace_id == context.workspace_id,
+            Conversation.contact_id == contact.id,
+            Conversation.channel_connection_id.in_(
+                sa.select(ChannelConnection.id).where(ChannelConnection.kind == "max")
+            ),
+        )
+        .values(contact_id=None)
+    )
     contact.updated_at = deleted_at
     contact.version += 1
     # These tables are lookup indexes rather than the canonical contact
@@ -2482,6 +2496,11 @@ async def delete_deal(
         )
 
     deal.deleted_at = deleted_at
+    await db.execute(
+        sa.update(SupportTicket)
+        .where(SupportTicket.workspace_id == context.workspace_id, SupportTicket.deal_id == deal.id)
+        .values(deal_id=None, version=SupportTicket.version + 1)
+    )
     deal.updated_at = deleted_at
     deal.version += 1
     record_domain_event(
@@ -2983,7 +3002,18 @@ async def list_activity(
         resource="activity",
         cursor=cursor,
     )
-    query = sa.select(ActivityEvent).where(ActivityEvent.workspace_id == context.workspace_id)
+    query = sa.select(ActivityEvent).where(
+        ActivityEvent.workspace_id == context.workspace_id,
+        ActivityEvent.entity_type.not_in(["ticket", "topic", "max_media"]),
+        sa.or_(
+            ActivityEvent.entity_type != "message",
+            ActivityEvent.entity_id.not_in(
+                sa.select(Message.id).where(
+                    Message.workspace_id == context.workspace_id, Message.topic_id.is_not(None)
+                )
+            ),
+        ),
+    )
     if is_employee(context):
         visible_deal_ids = sa.select(Deal.id).where(
             Deal.workspace_id == context.workspace_id,

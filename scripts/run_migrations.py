@@ -10,9 +10,9 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 
 from sqlalchemy import create_engine, text
-
 
 LOCK_KEY = 7_035_467_038_742_651_345
 
@@ -22,9 +22,13 @@ def main() -> None:
     if not database_url:
         raise SystemExit("PULSE_DATABASE_URL is required to run migrations")
 
-    engine = create_engine(database_url, pool_pre_ping=True)
+    # Keep a session lock, never an open transaction: CREATE INDEX CONCURRENTLY
+    # in Alembic waits for older snapshots. Even a second replica blocking on
+    # pg_advisory_lock can keep one alive, so poll in short autocommit statements.
+    engine = create_engine(database_url, isolation_level="AUTOCOMMIT", pool_pre_ping=True)
     with engine.connect() as connection:
-        connection.execute(text("SELECT pg_advisory_lock(:key)"), {"key": LOCK_KEY})
+        while not connection.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": LOCK_KEY}):
+            time.sleep(1)
         try:
             subprocess.run(
                 [

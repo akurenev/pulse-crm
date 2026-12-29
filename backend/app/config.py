@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     static_dir: Path = Path("/app/backend/static")
     integration_encryption_key: str | None = None
     integration_encryption_key_id: str = "primary"
+    max_media_hosts: list[str] = Field(default_factory=list)
+    tinyasr_dir: Path = Path("/opt/tinyasr")
     mail_allowed_hosts: list[str] = Field(
         default_factory=lambda: ["imap.majordomo.ru", "smtp.majordomo.ru"]
     )

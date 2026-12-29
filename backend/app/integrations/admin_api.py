@@ -9,6 +9,7 @@ explicit rotation responses.
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import uuid
 from datetime import UTC, datetime
@@ -20,9 +21,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.db import get_session
 from app.integrations.amo import AMO_ENTITY_TYPES
+from app.integrations.channels.max import MaxAdapter
 from app.integrations.forms import FormOriginError, normalize_origin
+from app.integrations.max_media_audio import tinyasr_available
+from app.integrations.max_transport_models import MaxBotBinding
 from app.integrations.models import (
     AmoConnectionStatus,
     AmoCRMConnection,
@@ -40,6 +45,8 @@ from app.integrations.models import (
 from app.integrations.notifications import EMPLOYEE_RULE_CHANNELS
 from app.integrations.s3 import AttachmentStorage
 from app.integrations.secrets import SecretCipher
+from app.integrations.topic_models import SupportQueue
+from app.integrations.transports import ChannelTransportError
 from app.models import BackgroundJob, Membership, Pipeline, Source, Stage, User
 from app.security import CurrentAdmin
 from app.services.events import record_audit_event, record_domain_event
@@ -139,6 +146,16 @@ class ChannelConnectionRead(BaseModel):
     version: int
     created_at: datetime
     updated_at: datetime
+
+
+class MaxDiagnostics(BaseModel):
+    healthy: bool
+    subscribed: bool
+    foreign_subscription: bool = False
+    tinyasr_available: bool = False
+    webhook_url: str
+    bot_username: str | None = None
+    detail: str | None = None
 
 
 class FormCreate(BaseModel):
@@ -481,6 +498,60 @@ async def _commit_or_conflict(db: AsyncSession, message: str) -> None:
         raise _constraint_conflict(message) from exc
 
 
+async def _validate_max_settings(
+    db: AsyncSession,
+    workspace_id: uuid.UUID,
+    settings: dict[str, Any] | None,
+    credentials: dict[str, Any] | None,
+    *,
+    was_enabled: bool = False,
+) -> None:
+    if settings is None or any(
+        key.casefold() in {"webhook_secret", "access_token", "bot_token", "token"}
+        for key in settings
+    ):
+        raise HTTPException(422, "Секреты MAX должны передаваться в credentials")
+    mode = settings.get("max_mode")
+    if mode is None and was_enabled:
+        raise HTTPException(422, "После перехода к темам отключить режим MAX нельзя")
+    if mode is not None and mode not in ("mixed", "support", "sales"):
+        raise HTTPException(422, "Неверный режим MAX")
+    queue = settings.get("max_queue_id")
+    if mode in ("mixed", "support") or queue:
+        try:
+            queue_id = uuid.UUID(str(queue))
+        except ValueError:
+            raise HTTPException(422, "Выберите очередь поддержки MAX") from None
+        if not await db.scalar(
+            sa.select(SupportQueue.id).where(
+                SupportQueue.workspace_id == workspace_id,
+                SupportQueue.id == queue_id,
+            )
+        ):
+            raise _not_found("support queue")
+    minutes = settings.get("max_asr_minutes", 1)
+    if (
+        type(settings.get("max_asr_enabled", False)) is not bool
+        or type(minutes) is not int
+        or not 1 <= minutes <= 30
+    ):
+        raise HTTPException(422, "Проверьте настройки распознавания аудио MAX")
+    if credentials:
+        token = credentials.get("access_token") or credentials.get("token")
+        secret = credentials.get("webhook_secret") or secrets.token_urlsafe(32)
+        if (
+            not isinstance(token, str)
+            or not token
+            or not token.isascii()
+            or not token.isprintable()
+            or token.strip() != token
+            or not isinstance(secret, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{5,256}", secret)
+        ):
+            raise HTTPException(422, "Проверьте токен и секрет вебхука MAX")
+        credentials["webhook_secret"] = secret
+
+
 def _channel_read(entity: ChannelConnection) -> ChannelConnectionRead:
     return ChannelConnectionRead(
         id=entity.id,
@@ -544,6 +615,12 @@ async def create_channel(
     context: CurrentAdmin,
     db: AsyncSession = Depends(get_session),
 ) -> ChannelConnectionRead:
+    if payload.kind is ChannelKind.max:
+        await _validate_max_settings(
+            db, context.workspace_id, payload.settings, payload.credentials
+        )
+        if payload.status is ConnectionStatus.active and not payload.credentials:
+            raise HTTPException(422, "Для подключения нужен токен MAX")
     await _validate_routing(
         db,
         workspace_id=context.workspace_id,
@@ -606,6 +683,25 @@ async def update_channel(
 ) -> ChannelConnectionRead:
     current = await _get_channel(db, context.workspace_id, entity_id)
     values = payload.model_dump(exclude_unset=True, exclude={"expected_version", "credentials"})
+    migrate_max = False
+    if current.kind is ChannelKind.max:
+        settings = values.get("settings", current.settings)
+        was_enabled = bool(current.settings.get("max_mode"))
+        await _validate_max_settings(
+            db,
+            context.workspace_id,
+            settings,
+            payload.credentials,
+            was_enabled=was_enabled,
+        )
+        migrate_max = bool(settings.get("max_mode")) and not was_enabled
+        has_credentials = (
+            bool(payload.credentials)
+            if "credentials" in payload.model_fields_set
+            else bool(current.encrypted_credentials)
+        )
+        if values.get("status", current.status) is ConnectionStatus.active and not has_credentials:
+            raise HTTPException(422, "Для подключения нужен токен MAX")
     pipeline_id = values.get("default_pipeline_id", current.default_pipeline_id)
     stage_id = values.get("default_stage_id", current.default_stage_id)
     assignee_id = values.get("default_assignee_id", current.default_assignee_id)
@@ -627,6 +723,29 @@ async def update_channel(
         else:
             values["encrypted_credentials"] = None
             values["credentials_key_id"] = None
+        if current.kind is ChannelKind.max:
+            binding = await db.get(MaxBotBinding, entity_id)
+            if binding and credentials:
+                candidate = ChannelConnection(
+                    id=entity_id,
+                    workspace_id=context.workspace_id,
+                    kind=ChannelKind.max,
+                    settings=current.settings,
+                    encrypted_credentials=values["encrypted_credentials"],
+                    credentials_key_id=values["credentials_key_id"],
+                )
+                await db.commit()
+                try:
+                    adapter = request.app.state.channel_adapter_factory.build(candidate)
+                    info = await adapter.diagnostics(binding.webhook_url, subscribe=False)
+                except (ValueError, ChannelTransportError, AttributeError):
+                    raise HTTPException(422, "Проверьте новый токен MAX") from None
+                if info.bot_id != binding.bot_user_id:
+                    raise HTTPException(409, "Для другого бота создайте отдельное подключение")
+            if binding:
+                binding.subscribed = False
+                values["last_healthcheck_at"] = None
+                values["last_error"] = "После смены реквизитов обновите подписку MAX"
     values.update(version=payload.expected_version + 1, updated_at=datetime.now(UTC))
     entity = (
         await db.execute(
@@ -642,6 +761,10 @@ async def update_channel(
     ).scalar_one_or_none()
     if entity is None:
         raise _version_conflict()
+    if migrate_max:
+        from app.integrations.topic_inbound import migrate_connection
+
+        await migrate_connection(db, entity)
     record_domain_event(
         db,
         workspace_id=context.workspace_id,
@@ -652,6 +775,120 @@ async def update_channel(
     )
     await _commit_or_conflict(db, "channel connection name already exists")
     return _channel_read(entity)
+
+
+@router.post("/channels/{entity_id}/max/check")
+async def check_max(
+    entity_id: uuid.UUID,
+    request: Request,
+    context: CurrentAdmin,
+    db: AsyncSession = Depends(get_session),
+) -> MaxDiagnostics:
+    return await _inspect_max(db, context, request, entity_id, subscribe=False)
+
+
+@router.post("/channels/{entity_id}/max/subscribe")
+async def subscribe_max(
+    entity_id: uuid.UUID,
+    request: Request,
+    context: CurrentAdmin,
+    confirm_other: bool = False,
+    db: AsyncSession = Depends(get_session),
+) -> MaxDiagnostics:
+    return await _inspect_max(
+        db, context, request, entity_id, subscribe=True, confirm_other=confirm_other
+    )
+
+
+async def _inspect_max(
+    db: AsyncSession,
+    context: CurrentAdmin,
+    request: Request,
+    entity_id: uuid.UUID,
+    *,
+    subscribe: bool,
+    confirm_other: bool = False,
+) -> MaxDiagnostics:
+    channel = await _get_channel(db, context.workspace_id, entity_id)
+    if channel.kind is not ChannelKind.max:
+        raise _not_found("MAX channel")
+    if subscribe and channel.status is not ConnectionStatus.active:
+        raise HTTPException(422, "Сначала включите канал MAX")
+    host = request.url.hostname
+    # Never send a webhook secret to a client-supplied URL or an untrusted Host header.
+    if (
+        not host
+        or host not in get_settings().allowed_hosts
+        or not re.fullmatch(r"[a-z0-9.-]+", host)
+    ):
+        raise HTTPException(422, "Домен CRM отсутствует в списке разрешённых")
+    if subscribe and (request.url.scheme != "https" or request.url.port not in (None, 443)):
+        raise HTTPException(422, "Подписка MAX требует HTTPS на порту 443")
+    url = f"https://{host}/hooks/v1/max/{channel.id}"
+    try:
+        adapter = request.app.state.channel_adapter_factory.build(channel)
+    except (ValueError, AttributeError):
+        raise HTTPException(422, "Проверьте учётные данные MAX") from None
+    if not isinstance(adapter, MaxAdapter):
+        raise HTTPException(503, "MAX недоступен")
+    version = channel.version
+    await db.commit()
+    result = MaxDiagnostics(healthy=False, subscribed=False, webhook_url=url)
+    result.tinyasr_available = await tinyasr_available()
+    try:
+        info = await adapter.diagnostics(url, subscribe=False)
+        binding = await db.get(MaxBotBinding, entity_id, with_for_update=True)
+        if binding and binding.bot_user_id != info.bot_id:
+            raise HTTPException(409, "Для другого бота создайте отдельное подключение")
+        if not binding:
+            binding = MaxBotBinding(
+                connection_id=entity_id,
+                workspace_id=context.workspace_id,
+                bot_user_id=info.bot_id,
+                webhook_url=url,
+            )
+            db.add(binding)
+        binding.username = info.username
+        binding.webhook_url = url
+        binding.subscribed = info.subscribed
+        # Claim exclusive bot ownership before attempting to change any remote subscriptions.
+        await _commit_or_conflict(db, "Этот бот уже привязан к другому подключению")
+        if subscribe:
+            if info.other_subscription and not confirm_other:
+                raise HTTPException(409, "У бота есть другой вебхук. Подтвердите подписку.")
+            info = await adapter.diagnostics(url, subscribe=True)
+            binding.subscribed = info.subscribed
+        result.bot_username = info.username
+        result.subscribed = info.subscribed
+        result.foreign_subscription = info.other_subscription
+        result.healthy = True
+        if not result.subscribed:
+            result.detail = "Подписка на события MAX отсутствует или неполна"
+    except ChannelTransportError:
+        result.detail = "Не удалось проверить MAX. Проверьте токен и доступность API."
+    updated = await db.scalar(
+        sa.update(ChannelConnection)
+        .where(
+            ChannelConnection.id == entity_id,
+            ChannelConnection.workspace_id == context.workspace_id,
+            ChannelConnection.version == version,
+        )
+        .values(last_healthcheck_at=datetime.now(UTC), last_error=result.detail)
+        .returning(ChannelConnection.id)
+    )
+    if updated is None:
+        raise _version_conflict()
+    if subscribe and result.subscribed:
+        record_domain_event(
+            db,
+            workspace_id=context.workspace_id,
+            event_type="channel_connection.subscribed",
+            entity_type="channel_connection",
+            entity_id=entity_id,
+            actor_id=context.user_id,
+        )
+    await db.commit()
+    return result
 
 
 @router.delete("/channels/{entity_id}", status_code=status.HTTP_204_NO_CONTENT)

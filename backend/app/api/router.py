@@ -8,9 +8,13 @@ from app.integrations import (
     consents_api,
     dadata_api,
     dadata_bulk,
+    max_media,
+    max_transport_invites,
     mcp_api,
     operations_api,
     subscription_import_api,
+    support_api,
+    topic_api,
 )
 from app.integrations import api as integrations_api
 from app.mail import api as mail_api
@@ -35,3 +39,7 @@ api_router.include_router(mcp_api.router)
 api_router.include_router(operations_api.router)
 api_router.include_router(subscription_import_api.router)
 api_router.include_router(mail_api.router)
+api_router.include_router(max_media.router)
+api_router.include_router(max_transport_invites.router)
+api_router.include_router(topic_api.router)
+api_router.include_router(support_api.router)

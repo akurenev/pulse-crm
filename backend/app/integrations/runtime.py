@@ -27,6 +27,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
+from weakref import WeakValueDictionary
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,11 +41,14 @@ from app.integrations.channels.base import (
     SendResult,
 )
 from app.integrations.channels.email import EmailAdapter
+from app.integrations.channels.max import MaxAdapter
 from app.integrations.inbound import (
     process_form_submission,
     process_inbound_event,
     process_normalized_channel_message,
 )
+from app.integrations.max_media_models import MaxMedia
+from app.integrations.max_transport_models import MaxBotBinding, MaxInvite
 from app.integrations.models import (
     AmoOAuthState,
     Attachment,
@@ -77,7 +81,8 @@ from app.integrations.notifications import (
 )
 from app.integrations.purchases import ensure_purchase_task
 from app.integrations.s3 import AttachmentStorage, AttachmentValidationError
-from app.integrations.transports import AsyncIMAPPoller
+from app.integrations.topics import can_deliver, check_support_sla, notify_topic, on_sent
+from app.integrations.transports import AsyncIMAPPoller, ChannelTransportError, MaxDeliveryRejected
 from app.integrations.web_push import (
     WebPushDeliverySender,
     enqueue_rule_push_delivery,
@@ -110,6 +115,7 @@ from app.services.jobs import (
     ClaimedJob,
     JobHandler,
     JobSupervisor,
+    RetryJob,
     SessionFactory,
     enqueue_job,
     recover_expired_leases,
@@ -127,6 +133,7 @@ JOB_PURCHASE_SCHEDULE = "purchase.schedule"
 JOB_RUNTIME_CLEANUP = "runtime.cleanup"
 JOB_RUNTIME_RECOVER = "runtime.recover"
 JOB_IMAP_POLL = "email.imap.poll"
+JOB_MAX_CHECK = "max.subscription.check"
 JOB_TASK_DUE_EVENT = "monitor.task.due"
 JOB_TASK_OVERDUE_EVENT = "monitor.task.overdue"
 JOB_DEAL_INACTIVE_EVENT = "monitor.deal.inactive"
@@ -183,6 +190,7 @@ RUNTIME_JOB_TYPES = frozenset(
         JOB_RUNTIME_CLEANUP,
         JOB_RUNTIME_RECOVER,
         JOB_IMAP_POLL,
+        JOB_MAX_CHECK,
         JOB_TASK_DUE_EVENT,
         JOB_TASK_OVERDUE_EVENT,
         JOB_DEAL_INACTIVE_EVENT,
@@ -301,10 +309,7 @@ async def _trusted_notification_target(
     if direct_target_type is not None and event.aggregate_type == direct_target_type:
         target_type = direct_target_type
         target_id = event.aggregate_id
-    elif (
-        event.event_type == "purchase.due_soon"
-        and event.aggregate_type == "purchase_schedule"
-    ):
+    elif event.event_type == "purchase.due_soon" and event.aggregate_type == "purchase_schedule":
         target_type = "task"
         target_id = _optional_uuid(event.payload.get("task_id"))
     elif event.event_type == "message.inbound.received" and event.aggregate_type == "message":
@@ -514,6 +519,7 @@ class RuntimeHandlers:
         self.android_push_sender = android_push_sender
         self.now = now
         self.cleanup_batch_size = cleanup_batch_size
+        self._max_dialogs: WeakValueDictionary[uuid.UUID, asyncio.Lock] = WeakValueDictionary()
 
     async def _default_inbound_processor(self, session: AsyncSession, event: InboundEvent) -> None:
         await process_inbound_event(
@@ -534,6 +540,7 @@ class RuntimeHandlers:
             JOB_RUNTIME_CLEANUP: self.cleanup,
             JOB_RUNTIME_RECOVER: self.recover,
             JOB_IMAP_POLL: self.poll_imap,
+            JOB_MAX_CHECK: self.check_max,
             JOB_TASK_DUE_EVENT: self.emit_task_due,
             JOB_TASK_OVERDUE_EVENT: self.emit_task_overdue,
             JOB_DEAL_INACTIVE_EVENT: self.emit_deal_inactive,
@@ -598,6 +605,8 @@ class RuntimeHandlers:
 
     async def send_message(self, job: ClaimedJob) -> None:
         message_id = _payload_uuid(job, "message_id")
+        reserved = False
+        dialog_lock: asyncio.Lock | None = None
         try:
             context = await self._message_context(message_id, job=job)
             if context is None:
@@ -605,24 +614,137 @@ class RuntimeHandlers:
             message, conversation, connection, attachment_records, reply_to_provider_id = context
             if self.adapter_factory is None:
                 raise RuntimeWiringError("connection adapter factory is not configured")
+            if connection.kind is ChannelKind.max or message.topic_id:
+                lock = self._max_dialogs.setdefault(conversation.id, asyncio.Lock())
+                await lock.acquire()
+                dialog_lock = lock
             attachments = await self._materialize_outbound_attachments(
                 workspace_id=message.workspace_id,
                 records=attachment_records,
             )
             adapter = await _resolve(self.adapter_factory(connection))
-            result = await adapter.send_message(
-                OutboundMessage(
-                    thread_id=conversation.external_thread_id,
-                    recipient_id=str(conversation.participant.get("recipient_id") or "") or None,
-                    text=message.body,
-                    reply_to_message_id=reply_to_provider_id,
-                    attachments=attachments,
-                )
+            bot = (
+                message.metadata_json
+                if message.topic_id
+                and (message.metadata_json.get("bot") or message.metadata_json.get("resolve"))
+                else {}
             )
+            outgoing = OutboundMessage(
+                thread_id=conversation.external_thread_id,
+                recipient_id=str(conversation.participant.get("recipient_id") or "") or None,
+                text=message.body,
+                reply_to_message_id=reply_to_provider_id,
+                attachments=attachments,
+                buttons=bot.get("buttons"),
+                callback_id=bot.get("callback_id"),
+                upload_receipt=message.metadata_json.get("max_upload_receipt"),
+            )
+            if connection.kind is ChannelKind.max or message.topic_id:
+                reserved = await self._reserve_max(message, conversation, connection)
+                if not reserved:
+                    return
+            result = await adapter.send_message(outgoing)
             await self._mark_message_sent(message.id, result, workspace_id=message.workspace_id)
+        except MaxDeliveryRejected as exc:
+            if not reserved:
+                raise
+            retry = exc.retryable and job.attempts < job.max_attempts
+            await self._max_failure(
+                message_id,
+                job,
+                MessageStatus.queued if retry else MessageStatus.failed,
+                str(exc),
+                receipt=exc.upload_receipt if retry else None,
+            )
+            if retry:
+                raise RetryJob(str(exc), delay_seconds=30 * 2 ** (job.attempts - 1)) from None
+        except asyncio.CancelledError:
+            if reserved:
+                await self._max_failure(message_id, job)
+            raise
         except Exception as exc:
+            if reserved:
+                # Missing acknowledgement is not evidence of non-delivery.
+                await self._max_failure(message_id, job)
+                return
             await self._mark_message_failed_if_terminal(message_id, job, exc)
             raise
+        finally:
+            if dialog_lock:
+                dialog_lock.release()
+
+    async def _reserve_max(
+        self, message: Message, conversation: Conversation, connection: ChannelConnection
+    ) -> bool:
+        """Commit a durable fence *before* MAX can observe the POST."""
+        async with self.session_factory() as session, session.begin():
+            current = await session.scalar(
+                sa.select(Message)
+                .where(
+                    Message.id == message.id,
+                    Message.workspace_id == message.workspace_id,
+                    Message.direction == MessageDirection.outbound,
+                    Message.status == MessageStatus.queued,
+                )
+                .with_for_update()
+            )
+            if current is None:
+                return False
+            channel = await session.get(ChannelConnection, connection.id)
+            chat = await session.get(Conversation, conversation.id)
+            allowed = (
+                channel is not None
+                and channel.status is ConnectionStatus.active
+                and channel.version == connection.version
+                and chat is not None
+                and chat.participant.get("recipient_id")
+                == conversation.participant.get("recipient_id")
+                and chat.external_thread_id == conversation.external_thread_id
+                and chat.channel_connection_id == channel.id
+                and current.conversation_id == chat.id
+                and current.topic_id == message.topic_id
+                and (not current.topic_id or await can_deliver(session, current))
+            )
+            if not allowed:
+                current.status = MessageStatus.failed
+                current.failed_at = self.now()
+                current.last_error = "Отправка отменена. Проверьте адресата, статус и доступ."
+                await notify_topic(session, current.topic_id)
+                return False
+            current.status = MessageStatus.sending
+            current.updated_at = self.now()
+            return True
+
+    async def _max_failure(
+        self,
+        message_id: uuid.UUID,
+        job: ClaimedJob,
+        status: MessageStatus = MessageStatus.unknown,
+        detail: str = "MAX не подтвердил отправку. Проверьте переписку перед повтором.",
+        *,
+        receipt: str | None = None,
+    ) -> None:
+        async with self.session_factory() as session, session.begin():
+            message = await session.scalar(
+                sa.select(Message)
+                .where(
+                    Message.id == message_id,
+                    Message.workspace_id == job.workspace_id,
+                    Message.status == MessageStatus.sending,
+                )
+                .with_for_update()
+            )
+            if message is None:
+                return
+            metadata = dict(message.metadata_json)
+            metadata.pop("max_upload_receipt", None)
+            if receipt:
+                metadata["max_upload_receipt"] = receipt
+            message.metadata_json = metadata
+            message.status = status
+            message.last_error = detail
+            message.failed_at = self.now() if status != MessageStatus.queued else None
+            await notify_topic(session, message.topic_id)
 
     async def _message_context(
         self, message_id: uuid.UUID, *, job: ClaimedJob
@@ -654,7 +776,12 @@ class RuntimeHandlers:
             _require_job_workspace(job, message.workspace_id)
             _require_job_workspace(job, conversation.workspace_id)
             _require_job_workspace(job, connection.workspace_id)
-            if message.status in {MessageStatus.sent, MessageStatus.failed}:
+            if message.status in {
+                MessageStatus.sent,
+                MessageStatus.failed,
+                MessageStatus.sending,
+                MessageStatus.unknown,
+            }:
                 return None
             if (
                 message.direction is not MessageDirection.outbound
@@ -733,13 +860,19 @@ class RuntimeHandlers:
                 )
                 if message is None or message.status is MessageStatus.sent:
                     return
-                if message.status is not MessageStatus.queued:
+                if message.status not in {MessageStatus.queued, MessageStatus.sending}:
                     raise RuntimeError("outbound message left queued state before acknowledgement")
                 message.status = MessageStatus.sent
                 message.provider_message_id = result.provider_message_id
                 message.sent_at = result.sent_at
                 message.failed_at = None
                 message.last_error = None
+                if "max_upload_receipt" in message.metadata_json:
+                    message.metadata_json = {
+                        k: v for k, v in message.metadata_json.items() if k != "max_upload_receipt"
+                    }
+                if message.topic_id:
+                    await on_sent(session, message)
                 record_domain_event(
                     session,
                     workspace_id=message.workspace_id,
@@ -770,6 +903,7 @@ class RuntimeHandlers:
                 message.status = MessageStatus.failed
                 message.failed_at = self.now()
                 message.last_error = str(error)[:MAX_ERROR_LENGTH]
+                await notify_topic(session, message.topic_id)
 
     async def process_inbound(self, job: ClaimedJob) -> None:
         event_id = _payload_uuid(job, "inbound_event_id")
@@ -788,6 +922,19 @@ class RuntimeHandlers:
                         return
                     event.status = InboundStatus.processing
                     await self.inbound_processor(session, event)
+                    if event.source_key.startswith("max:") and "max_encrypted" in event.payload:
+                        await session.flush()
+                        pending = await session.scalar(
+                            sa.select(MaxMedia.id)
+                            .where(
+                                MaxMedia.event_id == event.id,
+                                MaxMedia.workspace_id == event.workspace_id,
+                                MaxMedia.status == "pending",
+                            )
+                            .limit(1)
+                        )
+                        if not pending:
+                            event.payload = {}
                     event.status = InboundStatus.processed
                     event.processed_at = self.now()
                     event.last_error = None
@@ -899,15 +1046,11 @@ class RuntimeHandlers:
             )
         ).all()
         matching_rows = [
-            (rule, template)
-            for rule, template in rows
-            if self._rule_matches(rule, event.payload)
+            (rule, template) for rule, template in rows if self._rule_matches(rule, event.payload)
         ]
         if not matching_rows:
             return
-        target_entity_type, target_entity_id = await _trusted_notification_target(
-            session, event
-        )
+        target_entity_type, target_entity_id = await _trusted_notification_target(session, event)
         for rule, template in matching_rows:
             default_variables = {
                 "event_type": event.event_type,
@@ -1056,9 +1199,7 @@ class RuntimeHandlers:
                     raise ValueError("notification delivery is not sendable")
                 return delivery
 
-    async def _send_notification_delivery(
-        self, delivery: NotificationDelivery
-    ) -> SendResult:
+    async def _send_notification_delivery(self, delivery: NotificationDelivery) -> SendResult:
         if delivery.channel in IN_APP_CHANNELS:
             return SendResult(
                 provider_message_id=f"in-app:{delivery.id}",
@@ -1314,12 +1455,88 @@ class RuntimeHandlers:
                     schedule_id=schedule_id,
                 )
 
+    async def check_max(self, job: ClaimedJob) -> None:
+        """Detect an automatically removed subscription. Never overwrite another webhook."""
+        connection_id = _payload_uuid(job, "channel_connection_id")
+        async with self.session_factory() as session:
+            binding = await session.get(MaxBotBinding, connection_id)
+            channel = await session.get(ChannelConnection, connection_id)
+            if not binding or not channel or channel.status != ConnectionStatus.active:
+                return
+            _require_job_workspace(job, channel.workspace_id)
+            _require_job_workspace(job, binding.workspace_id)
+        if not self.adapter_factory:
+            raise RuntimeWiringError("MAX adapter is not configured")
+        try:
+            adapter = await _resolve(self.adapter_factory(channel))
+            if not isinstance(adapter, MaxAdapter):
+                raise RuntimeWiringError("invalid MAX adapter")
+            info = await adapter.diagnostics(binding.webhook_url, subscribe=False)
+            ok = info.subscribed and info.bot_id == binding.bot_user_id
+            error = None if ok else "Подписка MAX отсутствует или неполна"
+        except (ChannelTransportError, ValueError):
+            ok = False
+            error = "Не удалось проверить подключение MAX"
+        async with self.session_factory() as session, session.begin():
+            current = await session.get(ChannelConnection, connection_id, with_for_update=True)
+            if (
+                current is None
+                or current.version != channel.version
+                or current.last_healthcheck_at != channel.last_healthcheck_at
+            ):
+                return
+            current.last_healthcheck_at = self.now()
+            current.last_error = error
+            await session.execute(
+                sa.update(MaxBotBinding)
+                .where(MaxBotBinding.connection_id == connection_id)
+                .values(subscribed=ok)
+            )
+            if binding.subscribed and not ok:
+                admins = await session.scalars(
+                    sa.select(Membership.user_id).where(
+                        Membership.workspace_id == channel.workspace_id,
+                        Membership.role.in_([Role.owner, Role.admin]),
+                    )
+                )
+                for admin in admins:
+                    session.add(
+                        NotificationDelivery(
+                            workspace_id=channel.workspace_id,
+                            recipient_id=admin,
+                            recipient_address="internal",
+                            audience=NotificationAudience.employee,
+                            channel="in_app_only",
+                            subject="Проверьте подписку MAX",
+                            body="Откройте настройки канала MAX и проверьте вебхук.",
+                            dedupe_key=f"max:check:{job.id}:{admin}",
+                        )
+                    )
+
     async def cleanup(self, job: ClaimedJob) -> None:
         _require_global_job(job)
         del job
         now = self.now()
         async with self.session_factory() as session:
             async with session.begin():
+                await session.execute(sa.delete(MaxInvite).where(MaxInvite.expires_at < now))
+                # Keep deduplication keys but forget temporary URLs and customer payloads.
+                # A queued media download still needs the original encrypted envelope.
+                await session.execute(
+                    sa.update(InboundEvent)
+                    .where(
+                        InboundEvent.status == InboundStatus.processed,
+                        InboundEvent.processed_at < now - timedelta(days=1),
+                        InboundEvent.source_key.like("max:%"),
+                        InboundEvent.payload["max_encrypted"].as_string().is_not(None),
+                        ~sa.exists(
+                            sa.select(MaxMedia.id).where(
+                                MaxMedia.event_id == InboundEvent.id, MaxMedia.status == "pending"
+                            )
+                        ),
+                    )
+                    .values(payload={})
+                )
                 result = CleanupResult(
                     realtime_events=await self._delete_batch(
                         session,
@@ -1385,6 +1602,27 @@ class RuntimeHandlers:
         async with self.session_factory() as session:
             async with session.begin():
                 await recover_expired_leases(session, now=self.now())
+            # A hard process exit can leave a reservation after MAX accepted a POST.
+            # Only a human can decide whether to send another message.
+            async with session.begin():
+                now = self.now()
+                affected = await session.scalars(
+                    sa.update(Message)
+                    .where(
+                        Message.status == MessageStatus.sending,
+                        Message.updated_at < now - timedelta(minutes=2),
+                    )
+                    .values(
+                        status=MessageStatus.unknown,
+                        failed_at=now,
+                        last_error="Статус отправки в MAX неизвестен. Проверьте переписку.",
+                    )
+                    .returning(Message.topic_id)
+                )
+                for topic_id in set(affected):
+                    await notify_topic(session, topic_id)
+            async with session.begin():
+                await check_support_sla(session, self.now())
 
     async def emit_task_due(self, job: ClaimedJob) -> None:
         await self._emit_task_event(job, event_type="task.due_soon", overdue=False)
@@ -2235,6 +2473,30 @@ class RuntimeScheduler:
             max_attempts=3,
         )
         self._count(scheduled, JOB_RUNTIME_RECOVER)
+        channels = await session.scalars(
+            sa.select(ChannelConnection)
+            .join(MaxBotBinding, MaxBotBinding.connection_id == ChannelConnection.id)
+            .where(
+                ChannelConnection.kind == ChannelKind.max,
+                ChannelConnection.status == ConnectionStatus.active,
+                sa.or_(
+                    ChannelConnection.last_healthcheck_at.is_(None),
+                    ChannelConnection.last_healthcheck_at < now - timedelta(minutes=15),
+                ),
+            )
+            .order_by(ChannelConnection.last_healthcheck_at.asc())
+            .limit(self.batch_size)
+        )
+        for channel in channels:
+            await _enqueue_runtime_job(
+                session,
+                JOB_MAX_CHECK,
+                {"channel_connection_id": str(channel.id)},
+                workspace_id=channel.workspace_id,
+                dedupe_key=f"max:check:{channel.id}:{int(now.timestamp()) // 900}",
+                max_attempts=3,
+            )
+            self._count(scheduled, JOB_MAX_CHECK)
 
 
 class IntegrationRuntime:

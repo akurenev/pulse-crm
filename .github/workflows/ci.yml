@@ -188,7 +188,13 @@ jobs:
         with:
           context: .
           file: Dockerfile
+          load: true
           push: false
           tags: pulse-crm:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Test offline tinyasr and Linux media sandbox
+        run: sh scripts/smoke_tinyasr.sh pulse-crm:ci --self-test
+      - name: Test production entrypoint, migrations and health checks
+        timeout-minutes: 5
+        run: sh scripts/smoke_container.sh pulse-crm:ci

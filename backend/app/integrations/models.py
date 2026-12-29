@@ -44,6 +44,8 @@ class MessageDirection(StrEnum):
 
 
 class MessageStatus(StrEnum):
+    sending = "sending"
+    unknown = "unknown"
     received = "received"
     queued = "queued"
     sent = "sent"
@@ -365,6 +367,17 @@ class Conversation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 class Message(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "messages"
     __table_args__ = (
+        sa.UniqueConstraint("topic_id", "client_key", name="uq_message_topic_command"),
+        sa.Index("ix_messages_topic_created", "topic_id", "created_at", "id"),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "conversation_id", "topic_id"],
+            [
+                "conversation_topics.workspace_id",
+                "conversation_topics.conversation_id",
+                "conversation_topics.id",
+            ],
+            name="fk_message_topic_scope",
+        ),
         sa.UniqueConstraint(
             "conversation_id", "provider_message_id", name="uq_message_conversation_provider_id"
         ),
@@ -389,6 +402,8 @@ class Message(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     conversation_id: Mapped[uuid.UUID] = mapped_column(
         UUID_TYPE, sa.ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
     )
+    topic_id: Mapped[uuid.UUID | None] = mapped_column(UUID_TYPE)
+    client_key: Mapped[str | None] = mapped_column(sa.String(120))
     reply_to_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID_TYPE, sa.ForeignKey("messages.id", ondelete="SET NULL")
     )
@@ -550,7 +565,8 @@ class NotificationDelivery(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         sa.CheckConstraint(
             "(target_entity_type IS NULL AND target_entity_id IS NULL) OR "
             "(target_entity_type IS NOT NULL AND "
-            "target_entity_type IN ('deal', 'task') AND target_entity_id IS NOT NULL)",
+            "target_entity_type IN ('deal', 'task', 'ticket', 'topic') "
+            "AND target_entity_id IS NOT NULL)",
             name="notification_delivery_target_pair",
         ),
         sa.Index(
