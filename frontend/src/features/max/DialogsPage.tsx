@@ -6,7 +6,8 @@ import { Button } from "../../components/Button";
 import { safeEntityId } from "../../lib/deep-links";
 import { useAuth } from "../../state/auth-store";
 import { errorText, queryPath, time, useMax, usePages, useSearchValue, useSummary, type Topic } from "./model";
-import { Routing, type RouteMode } from "./Routing";
+import { PublicBotLink } from "./PublicBotLink";
+import { Modal, Routing, type RouteMode } from "./Routing";
 import { Thread } from "./Thread";
 
 function TopicPane({ id, back, select }: { id: string; back: () => void; select: (id: string) => void }) {
@@ -60,6 +61,9 @@ export default function DialogsPage() {
   const [search, setSearch] = useState("");
   const q = useSearchValue(search);
   const summary = useSummary();
+  const links = useMax<{ name: string; url: string }[]>("/max/invites/public-links");
+  const [sharing, setSharing] = useState(false);
+  const canShare = !links.isError && !!links.data?.length;
   const { session } = useAuth();
   const list = usePages<Topic>(queryPath("/topics", { kind: filter === "review" ? "review" : "", scope: filter === "mine" ? "mine" : "", q }));
   const open = selected ?? (window.matchMedia?.("(max-width: 1050px)")?.matches ? null : list.items[0]?.id);
@@ -70,8 +74,16 @@ export default function DialogsPage() {
   const clear = () => setParams({}, { replace: true });
   return <div className="page mx-page">
     <header className="page-header"><h1>Диалоги</h1>
-      {summary.data?.support && <Link className="button" to="/support"><Headset size={16} /> Поддержка</Link>}
+      <div className="mx-row mx-dialog-actions">
+        {canShare && <Button onClick={() => setSharing(true)}><Link2 size={16} /> Ссылка на бота</Button>}
+        {summary.data?.support && <Link className="button" to="/support"><Headset size={16} /> Поддержка</Link>}
+      </div>
     </header>
+    {sharing && canShare && <Modal title="Ссылка на бота MAX" subtitle="Отправьте ссылку клиенту, чтобы он начал диалог. Для привязки к заказу используйте приглашение из сделки." close={() => setSharing(false)}>
+      <div className="mx-stack">
+        {links.data?.map((bot) => <PublicBotLink key={bot.url} name={bot.name} url={bot.url} />)}
+      </div>
+    </Modal>}
     <div className={"mx-panel mx-dialogs" + (open ? " mx-open" : "")}>
       <section className="mx-index">
         <label className="mx-search"><Search size={16} /><input type="search" maxLength={120} placeholder="Поиск по диалогам" aria-label="Поиск по диалогам" value={search} onChange={(e) => { setSearch(e.target.value); clear(); }} /></label>

@@ -226,6 +226,7 @@ export type ApiChannelKind = "email" | "telegram" | "max";
 export type ApiConnectionStatus = "disabled" | "active" | "degraded";
 
 export interface ApiChannelConnection {
+  max_public_url?: string | null;
   id: string;
   kind: ApiChannelKind;
   name: string;

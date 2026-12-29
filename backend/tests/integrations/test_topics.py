@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -12,6 +13,10 @@ import pytest_asyncio
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db import SessionLocal
+from app.integrations.android_push import _data
+from app.integrations.android_subscriptions import register_android_device
+from app.integrations.channels.base import SendResult
 from app.integrations.models import (
     ChannelConnection,
     ChannelKind,
@@ -22,24 +27,30 @@ from app.integrations.models import (
     MessageStatus,
     NotificationDelivery,
 )
+from app.integrations.runtime import RuntimeHandlers
+from app.integrations.secrets import SecretCipher
 from app.integrations.topic_inbound import make_topic, migrate_connection
 from app.integrations.topic_models import ConversationTopic as Topic
-from app.integrations.topic_models import SupportTicket
-from app.integrations.topics import check_support_sla, on_sent
+from app.integrations.topic_models import QueueMember, SupportTicket
+from app.integrations.topics import check_support_sla, on_sent, ticket_notice
+from app.integrations.web_push import WebPushSender, register_subscription
 from app.main import app
 from app.models import (
     Contact,
     Deal,
     DealContact,
+    DeliveryStatus,
     Membership,
     Pipeline,
     Role,
+    Session,
     Stage,
     User,
     Workspace,
     utcnow,
 )
 from app.security import AuthContext, get_auth_context
+from app.services.jobs import ClaimedJob
 
 API = "/api/v1"
 pytestmark = pytest.mark.asyncio
@@ -509,3 +520,106 @@ async def test_resolution_buttons(
     await handle_choice(db, inbox["chat"], inbox["channel"], callback, [topic], None)
     await db.commit()
     assert (await client.get(path)).json()["status"] == status
+
+
+@pytest.mark.parametrize("kind", ["topic", "ticket"])
+@pytest.mark.parametrize("revoke", [True, False])
+async def test_max_notice_push_delivery(
+    client: httpx.AsyncClient,
+    inbox: dict[str, Any],
+    db: AsyncSession,
+    kind: str,
+    revoke: bool,
+) -> None:
+    owner = await db.scalar(sa.select(Session))
+    assert owner
+    cipher = SecretCipher(b"t" * 32)
+    await register_subscription(
+        db,
+        cipher=cipher,
+        workspace_id=owner.workspace_id,
+        user_id=owner.user_id,
+        endpoint="https://push.example.com/test",
+        expiration_time=None,
+        p256dh="test",
+        auth="test",
+    )
+    await register_android_device(db, owner, cipher, token="test-device", binding="b" * 32, limit=1)
+    await db.commit()
+    now = utcnow() + timedelta(minutes=6)
+    if kind == "topic":
+        url = f"/dialogs?topic={inbox['topic']}"
+        for _ in range(2):
+            await check_support_sla(db, now)
+            await db.commit()
+    else:
+        ticket_id = await create(client, inbox)
+        url = f"/support?ticket={ticket_id}"
+        ticket = await db.get(SupportTicket, UUID(ticket_id))
+        assert ticket
+        await ticket_notice(db, ticket, "Новая заявка", "new")
+        await db.commit()
+
+    deliveries = list(
+        await db.scalars(
+            sa.select(NotificationDelivery).where(NotificationDelivery.target_entity_type == kind)
+        )
+    )
+    owner_rows = [d for d in deliveries if d.recipient_id == owner.user_id]
+    assert sorted(d.channel for d in owner_rows) == ["android_push", "in_app_only", "web_push"]
+    # A duty member with no registered device still gets a bell for the free ticket.
+    duty_rows = [d for d in deliveries if d.recipient_id == inbox["duty"].id]
+    assert [d.channel for d in duty_rows] == (["in_app_only"] if kind == "ticket" else [])
+    if revoke:
+        if kind == "topic":
+            await create(client, inbox)
+        else:
+            # Even the owner loses access when removed from the queue.
+            await db.execute(sa.delete(QueueMember).where(QueueMember.user_id == owner.user_id))
+            await db.commit()
+
+    sent: list[dict[str, str]] = []
+
+    async def webpush(**kwargs: Any) -> None:
+        sent.append(json.loads(kwargs["data"]))
+
+    async def android(delivery: NotificationDelivery) -> SendResult:
+        sent.append(_data(delivery, "test-binding"))
+        return SendResult(provider_message_id="test", sent_at=now)
+
+    handlers = RuntimeHandlers(
+        web_push_sender=WebPushSender(
+            session_factory=SessionLocal,
+            cipher=cipher,
+            vapid_private_key="test",
+            vapid_subject="mailto:test@example.com",
+            webpush_call=webpush,
+        ),
+        android_push_sender=android,
+        now=lambda: now,
+    )
+    for delivery in owner_rows:
+        if delivery.channel == "in_app_only":
+            assert delivery.status == DeliveryStatus.delivered
+            continue
+        job = ClaimedJob(
+            id=uuid4(),
+            job_type="notification.deliver",
+            payload={"notification_delivery_id": str(delivery.id)},
+            attempts=1,
+            max_attempts=1,
+            lease_owner="test",
+            workspace_id=delivery.workspace_id,
+        )
+        await handlers.deliver_notification(job)
+        await handlers.deliver_notification(job)
+        await db.refresh(delivery)
+        assert delivery.status == (DeliveryStatus.failed if revoke else DeliveryStatus.delivered)
+    if revoke:
+        assert sent == []
+    else:
+        assert [payload["url"] for payload in sent] == [url, url]
+        assert [payload.get("kind") for payload in sent if "kind" in payload] == [kind]
+        assert all(
+            "Тест" not in str(payload) and "Нужна помощь" not in str(payload) for payload in sent
+        )

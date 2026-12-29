@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { pipeline } from "../../data/demo";
 import type { ApiChannelConnection } from "../../types/api";
+import DialogsPage from "./DialogsPage";
 import { MaxEditor } from "./Settings";
 import SupportPage from "./SupportPage";
 import { Thread } from "./Thread";
@@ -32,6 +33,29 @@ afterEach(cleanup);
 beforeEach(() => { vi.resetAllMocks(); });
 
 describe("MAX transport and authorization", () => {
+  it("copies a public link for the chosen bot and selects it when clipboard permission is denied", async () => {
+    const user = userEvent.setup();
+    const links = [
+      { name: "Сервис", url: "https://max.example.test/service_bot" },
+      { name: "Заказы", url: "https://max.example.test/orders_bot" },
+    ];
+    api.get.mockImplementation(async (path: string) => path === "/max/invites/public-links" ? links : { items: [] });
+    renderInApp(<DialogsPage />, "/dialogs");
+    await user.click(await screen.findByRole("button", { name: "Ссылка на бота" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Ссылка на бота MAX" }));
+    const buttons = dialog.getAllByRole("button", { name: "Копировать" });
+    await user.click(buttons[1]);
+    expect(await navigator.clipboard.readText()).toBe(links[1].url);
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockRejectedValueOnce(new Error("denied"));
+    await user.click(buttons[0]);
+    await dialog.findByText(/Скопируйте выделенную ссылку/);
+    const input = dialog.getByLabelText("Сервис") as HTMLInputElement;
+    expect(input).toHaveFocus();
+    expect(input.value.slice(input.selectionStart!, input.selectionEnd!)).toBe(links[0].url);
+    expect(api.post).not.toHaveBeenCalled();
+    write.mockRestore();
+  });
+
   it("sorts the whole queue on the server and leaves all available queues in the filter", async () => {
     api.get.mockImplementation(async (url: string) => url === "/support/queues"
       ? { items: [{ id: "duty", name: "Дежурная", can_manage: false }] }

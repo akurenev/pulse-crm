@@ -40,7 +40,7 @@ from app.integrations.transports import (
     MaxHTTPTransport,
 )
 from app.main import app
-from app.models import Contact, Deal, DealContact, Pipeline, Stage
+from app.models import Contact, Deal, DealContact, Membership, Pipeline, Role, Stage
 from app.services.jobs import ClaimedJob
 
 
@@ -144,6 +144,7 @@ async def test_max_mixed_ticket_from_webhook_and_customer_choice(
             check.status_code == 200 and check.json()["healthy"] and not check.json()["subscribed"]
         )
         assert isinstance(check.json()["tinyasr_available"], bool)
+        assert (await client.get("/api/v1/max/invites/public-links")).json() == []
         subscription["url"] = "https://other.test/hook"
         blocked = await client.post(f"{channel_url}/max/subscribe")
         assert blocked.status_code == 409 and subscription["url"] == "https://other.test/hook"
@@ -156,6 +157,13 @@ async def test_max_mixed_ticket_from_webhook_and_customer_choice(
             "secret": secret,
         }
         assert secret not in subscribe.text and token not in subscribe.text
+        from app.integrations.max_transport_invites import BOT_HOST
+
+        public_url = f"https://{BOT_HOST}/test_bot"
+        links = (await client.get("/api/v1/max/invites/public-links")).json()
+        assert links == [{"name": setup["name"], "url": public_url}]
+        assert (await client.get(root)).json()[0]["max_public_url"] == public_url
+        assert not await db.scalar(sa.select(MaxInvite.token_hash))
         another = await client.post(root, json={**setup, "name": "Другой канал"})
         assert another.status_code == 201
         duplicate_bot = await client.post(f"{root}/{another.json()['id']}/max/check")
@@ -596,3 +604,46 @@ async def test_expired_media_link_reloads_the_same_attachment_and_never_logs_url
         assert normalized.thread_id == "user:10" and normalized.reply_to_message_id == "old"
         assert await adapter.download_attachment(normalized.attachments[0]) == b"test"
         assert tag not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_public_links_filter_unsafe_and_unrelated_bots(
+    db: AsyncSession, client: httpx.AsyncClient, owner_auth: dict[str, Any]
+) -> None:
+    from app.integrations.max_transport_invites import BOT_HOST
+
+    ws = uuid.UUID(owner_auth["workspace"]["id"])
+    user = uuid.UUID(owner_auth["user"]["id"])
+    for i, username in enumerate(("staff_bot", "other_bot", "bad?start=test", "off_bot")):
+        channel = ChannelConnection(
+            workspace_id=ws,
+            name=f"Бот {i}",
+            kind=ChannelKind.max,
+            status=ConnectionStatus.disabled if i == 3 else ConnectionStatus.active,
+            settings={"max_mode": "sales"},
+            default_assignee_id=None if i == 1 else user,
+        )
+        db.add(channel)
+        await db.flush()
+        db.add(
+            MaxBotBinding(
+                workspace_id=ws,
+                connection_id=channel.id,
+                bot_user_id=str(i),
+                username=username,
+                subscribed=True,
+                webhook_url="https://crm.example.test/hook",
+            )
+        )
+    await db.commit()
+    path = "/api/v1/max/invites/public-links"
+    staff = {"name": "Бот 0", "url": f"https://{BOT_HOST}/staff_bot"}
+    assert (await client.get(path)).json() == [
+        staff,
+        {"name": "Бот 1", "url": f"https://{BOT_HOST}/other_bot"},
+    ]
+    await db.execute(
+        sa.update(Membership).where(Membership.user_id == user).values(role=Role.employee)
+    )
+    await db.commit()
+    assert (await client.get(path)).json() == [staff]

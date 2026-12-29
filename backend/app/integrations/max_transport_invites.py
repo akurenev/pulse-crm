@@ -1,4 +1,4 @@
-"""One-use MAX links carry context, never proof of a customer's identity."""
+"""Public MAX links and single-use deal invitations. Neither proves customer identity."""
 
 from __future__ import annotations
 
@@ -25,8 +25,8 @@ from app.integrations.models import (
     Conversation,
     ExternalIdentity,
 )
-from app.integrations.topic_models import ConversationTopic
-from app.integrations.topics import bot_reply
+from app.integrations.topic_models import ConversationTopic, QueueMember
+from app.integrations.topics import bot_reply, topic_access
 from app.integrations.transports import MAX_API_ROOT
 from app.models import Contact, Deal, DealContact, Membership, Role, Stage, StageType, User, utcnow
 from app.security import CurrentMutationUser, CurrentUser
@@ -49,28 +49,83 @@ class InviteLink(BaseModel):
     expires_at: datetime
 
 
-def _channels(workspace: UUID, deal: Deal) -> Any:
+def _bot_url(username: str | None) -> str | None:
+    if not username or not re.fullmatch(r"[a-zA-Z0-9_]{1,160}", username):
+        return None
+    return f"https://{BOT_HOST}/{username}"
+
+
+def _active_bots(workspace: UUID) -> Any:
     return (
         sa.select(ChannelConnection.id, ChannelConnection.name, MaxBotBinding.username)
         .join(MaxBotBinding, MaxBotBinding.connection_id == ChannelConnection.id)
         .where(
             ChannelConnection.workspace_id == workspace,
-            ChannelConnection.default_pipeline_id == deal.pipeline_id,
             ChannelConnection.kind == ChannelKind.max,
             ChannelConnection.status == ConnectionStatus.active,
-            ChannelConnection.settings["max_mode"].as_string().in_(("sales", "mixed")),
             MaxBotBinding.workspace_id == workspace,
             MaxBotBinding.subscribed.is_(True),
             MaxBotBinding.username.is_not(None),
-            sa.exists(
-                sa.select(Stage.id).where(
-                    Stage.id == deal.stage_id,
-                    Stage.workspace_id == workspace,
-                    Stage.stage_type == StageType.open,
-                )
-            ),
+            ChannelConnection.settings["max_mode"].as_string().in_(("sales", "mixed", "support")),
         )
-        .order_by(ChannelConnection.name)
+        .order_by(ChannelConnection.name, ChannelConnection.id)
+    )
+
+
+async def bot_links(db: AsyncSession, context: CurrentUser) -> dict[UUID, dict[str, str]]:
+    """Restrict staff to channels they handle. Never include connection IDs in public URLs."""
+    workspace = context.workspace_id
+    stmt = _active_bots(workspace)
+    if context.role not in (Role.admin, Role.owner):
+        queues = await db.scalars(
+            sa.select(QueueMember.queue_id).where(
+                QueueMember.workspace_id == workspace, QueueMember.user_id == context.user_id
+            )
+        )
+        visible_topic = sa.exists(
+            sa.select(ConversationTopic.id)
+            .join(Conversation, Conversation.id == ConversationTopic.conversation_id)
+            .where(
+                Conversation.channel_connection_id == ChannelConnection.id,
+                Conversation.workspace_id == workspace,
+                topic_access(context),
+            )
+        )
+        stmt = stmt.where(
+            sa.or_(
+                ChannelConnection.default_assignee_id == context.user_id,
+                ChannelConnection.settings["max_queue_id"]
+                .as_string()
+                .in_([str(q) for q in queues]),
+                visible_topic,
+            )
+        )
+    return {
+        cid: {"name": name, "url": url}
+        for cid, name, username in await db.execute(stmt)
+        if (url := _bot_url(username))
+    }
+
+
+@router.get("/public-links")
+async def public_links(
+    context: CurrentUser,
+    db: AsyncSession = Depends(get_session),
+) -> list[dict[str, str]]:
+    return list((await bot_links(db, context)).values())
+
+
+def _channels(workspace: UUID, deal: Deal) -> Any:
+    return _active_bots(workspace).where(
+        ChannelConnection.default_pipeline_id == deal.pipeline_id,
+        ChannelConnection.settings["max_mode"].as_string().in_(("sales", "mixed")),
+        sa.exists(
+            sa.select(Stage.id).where(
+                Stage.id == deal.stage_id,
+                Stage.workspace_id == workspace,
+                Stage.stage_type == StageType.open,
+            )
+        ),
     )
 
 
@@ -82,7 +137,7 @@ async def invite_channels(
 ) -> list[dict[str, Any]]:
     deal = await ensure_deal_access(db, context, deal_id)
     rows = await db.execute(_channels(context.workspace_id, deal))
-    return [{"id": cid, "name": name} for cid, name, _ in rows]
+    return [{"id": cid, "name": name} for cid, name, username in rows if _bot_url(username)]
 
 
 @router.post("")
@@ -100,7 +155,7 @@ async def create_invite(
             )
         )
     ).first()
-    if not row or not re.fullmatch(r"[a-zA-Z0-9_]{1,160}", row.username):
+    if not row or not (url := _bot_url(row.username)):
         raise HTTPException(404, "Канал MAX недоступен")
     token = secrets.token_urlsafe(32)
     expires = utcnow() + timedelta(hours=24)
@@ -124,7 +179,7 @@ async def create_invite(
     )
     await db.commit()
     response.headers["Cache-Control"] = "no-store"
-    return InviteLink(url=f"https://{BOT_HOST}/{row.username}?start={token}", expires_at=expires)
+    return InviteLink(url=f"{url}?start={token}", expires_at=expires)
 
 
 async def accept_invite(

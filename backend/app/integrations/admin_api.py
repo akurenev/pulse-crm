@@ -27,6 +27,7 @@ from app.integrations.amo import AMO_ENTITY_TYPES
 from app.integrations.channels.max import MaxAdapter
 from app.integrations.forms import FormOriginError, normalize_origin
 from app.integrations.max_media_audio import tinyasr_available
+from app.integrations.max_transport_invites import bot_links
 from app.integrations.max_transport_models import MaxBotBinding
 from app.integrations.models import (
     AmoConnectionStatus,
@@ -136,6 +137,7 @@ class ChannelConnectionUpdate(VersionedUpdate):
 
 
 class ChannelConnectionRead(BaseModel):
+    max_public_url: str | None = None
     id: uuid.UUID
     kind: ChannelKind
     name: str
@@ -609,7 +611,12 @@ async def list_channels(
             )
         ).all()
     )
-    return [_channel_read(entity) for entity in entities]
+    links = await bot_links(db, context) if any(c.kind == ChannelKind.max for c in entities) else {}
+    channels = [_channel_read(entity) for entity in entities]
+    for channel in channels:
+        if channel.id in links:
+            channel.max_public_url = links[channel.id]["url"]
+    return channels
 
 
 @router.post("/channels", response_model=ChannelConnectionRead, status_code=status.HTTP_201_CREATED)

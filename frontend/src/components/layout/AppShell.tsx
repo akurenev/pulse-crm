@@ -18,10 +18,9 @@ import {
   Settings,
   Smartphone,
   Users,
-  X,
 } from "lucide-react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 
 import { useSummary } from "../../features/max/model";
 import { users } from "../../data/demo";
@@ -32,13 +31,13 @@ import { useAuth } from "../../state/auth-store";
 import { CrmProvider } from "../../state/crm-store";
 import type { ApiInAppNotification } from "../../types/api";
 import type { UserSummary } from "../../types/crm";
+import { AndroidReleaseDialog } from "../AndroidReleaseDialog";
+import AndroidUpdateBanner from "../AndroidUpdateBanner";
 import { Avatar } from "../Avatar";
 import { BrandMark } from "../BrandMark";
 import { PushNotificationSettings } from "../PushNotificationSettings";
 import { AndroidPushSettings } from "../AndroidPushSettings";
 import { useAndroidPush, type AndroidPushControl } from "../useAndroidPush";
-
-const AndroidRelease = lazy(() => import("../AndroidRelease"));
 
 const navigation = [
   { to: "/", label: "Главная", icon: Home, end: true },
@@ -181,6 +180,7 @@ export function AppShell() {
         <UserMenu user={currentUser} email={session?.user.email ?? "owner@pulse.local"} onLogout={async () => { await logout(); navigate("/login", { replace: true }); }} />
       </header>
 
+      {isAndroidClient() && remoteEnabled && session && <AndroidUpdateBanner />}
       <main className="app-content">
         <Outlet key={location.pathname === "/dialogs" || location.pathname === "/support" ? accessEpoch : undefined} />
       </main>
@@ -276,7 +276,7 @@ function useRealtimeRefresh(refreshSession: (options?: { failClosed?: boolean })
       refreshTimeout = null;
       if (disposed) return;
       void queryClient.invalidateQueries({
-        predicate: (query) => query.queryKey[0] !== "push",
+        predicate: (query) => query.queryKey[0] !== "push" && query.queryKey[0] !== "android-release",
       });
       window.dispatchEvent(new Event("pulse:refresh"));
     };
@@ -393,20 +393,7 @@ function UserMenu({ user, email, onLogout }: { user: UserSummary; email: string;
           </DropdownMenu.Content>
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
-      <Dialog.Portal>
-        <Dialog.Overlay className="dialog-overlay" />
-        <Dialog.Content className="dialog-content android-dialog"
-          onCloseAutoFocus={(event) => { event.preventDefault(); trigger.current?.focus(); }}>
-          <header className="dialog-header">
-            <div>
-              <Dialog.Title>Приложение для Android</Dialog.Title>
-              <Dialog.Description>Установка и обновление Pulse CRM</Dialog.Description>
-            </div>
-            <Dialog.Close className="icon-button" aria-label="Закрыть"><X size={20} /></Dialog.Close>
-          </header>
-          <Suspense fallback={<p role="status">Загружаем данные…</p>}><AndroidRelease /></Suspense>
-        </Dialog.Content>
-      </Dialog.Portal>
+      <AndroidReleaseDialog returnFocus={trigger} />
     </Dialog.Root>
   );
 }

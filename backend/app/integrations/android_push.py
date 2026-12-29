@@ -29,6 +29,7 @@ from app.integrations.web_push import (
     WebPushDeliveryError,
     is_trusted_test_push_delivery,
     mail_subject_for_push,
+    push_target_visible,
     push_url,
     trusted_personal_mail_push_ids,
 )
@@ -118,7 +119,7 @@ def _data(delivery: NotificationDelivery, binding: str) -> dict[str, str]:
         kind = "mail"
     elif is_trusted_test_push_delivery(delivery):
         kind = "test"
-    elif delivery.target_entity_type in ("deal", "task"):
+    elif delivery.target_entity_type in ("deal", "task", "ticket", "topic"):
         kind = delivery.target_entity_type
     else:
         kind = "general"
@@ -233,6 +234,8 @@ class AndroidPushSender:
         # OAuth may have taken several seconds. Check session revocation/expiry
         # again immediately before dispatch. No DB connection spans an HTTP call.
         async with self._sessions() as db:
+            if not await push_target_visible(db, delivery):
+                return 0
             result_rows = await db.execute(active_devices(workspace, user, datetime.now(UTC)))
             rows: list[tuple[Device, Session]] = [
                 (row.AndroidPushSubscription, row.Session) for row in result_rows

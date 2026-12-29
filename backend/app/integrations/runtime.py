@@ -88,6 +88,7 @@ from app.integrations.web_push import (
     enqueue_rule_push_delivery,
     is_trusted_test_push_delivery,
     mirror_delivered_in_app_notification,
+    push_target_visible,
     trusted_personal_mail_push_ids,
 )
 from app.integrations.webhooks import VerifiedWebhook, accept_inbound_event
@@ -1311,6 +1312,10 @@ class RuntimeHandlers:
             or delivery.recipient_address != str(recipient_id)
         ):
             return False
+        if delivery.target_entity_type in {"ticket", "topic"}:
+            return delivery.channel in {"web_push", "android_push"} and await push_target_visible(
+                session, delivery, lock=True
+            )
         personal_mail_ids = trusted_personal_mail_push_ids(delivery)
         if personal_mail_ids is not None:
             account_id, message_id = personal_mail_ids

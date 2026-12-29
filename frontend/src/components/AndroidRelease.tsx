@@ -3,25 +3,15 @@ import { Check, Copy, Download, FileBox, Upload } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { useRef, useState, type MouseEvent } from "react";
 
+import { releaseEndpoint as endpoint, releaseOptions, downloadPath, type Release } from "../lib/android-release";
 import { isAndroidClient } from "../lib/android-push";
 import { api, ApiError, remoteEnabled } from "../lib/api";
 import { useAuth } from "../state/auth-store";
 import { Button } from "./Button";
 import "./AndroidRelease.css";
 
-const endpoint = "/android/release";
 const apkType = "application/vnd.android.package-archive";
 const maxSize = 20 * 1024 * 1024;
-const downloadPath = /^\/api\/v1\/android\/download\/[A-Za-z0-9_-]{43}\/Pulse-CRM\.apk$/;
-
-interface Release {
-  version_name: string;
-  version_code: number;
-  size_bytes: number;
-  sha256: string;
-  published_at: string;
-  download_path: string;
-}
 
 function sizeLabel(bytes: number) {
   return `${(bytes / 1024 / 1024).toLocaleString("ru-RU", { maximumFractionDigits: 2 })} МБ`;
@@ -41,16 +31,8 @@ export default function AndroidRelease() {
   const { session } = useAuth();
   const canPublish = session?.user.role === "owner" || session?.user.role === "admin";
   const queryClient = useQueryClient();
-  const queryKey = ["android-release", session?.workspace.id];
-  const query = useQuery({
-    queryKey,
-    queryFn: ({ signal }) => api.get<Release | null>(endpoint, { signal }),
-    enabled: remoteEnabled,
-    gcTime: 0,
-    staleTime: 0,
-    retry: false,
-    refetchOnWindowFocus: true,
-  });
+  const options = releaseOptions(session?.workspace.id);
+  const query = useQuery(options);
   const [notice, setNotice] = useState("");
 
   if (!remoteEnabled) return <p>В деморежиме публикация и скачивание APK недоступны.</p>;
@@ -67,8 +49,8 @@ export default function AndroidRelease() {
     let next: Release | null = null;
     if (file) next = await api.putBlob<Release>(endpoint, file, apkType);
     else await api.delete(endpoint);
-    await queryClient.cancelQueries({ queryKey });
-    queryClient.setQueryData(queryKey, next);
+    await queryClient.cancelQueries({ queryKey: options.queryKey });
+    queryClient.setQueryData(options.queryKey, next);
     setNotice(next ? "APK опубликован. Новый QR-код доступен сотрудникам." : "Публикация снята. Ссылка больше не действует.");
   }
 

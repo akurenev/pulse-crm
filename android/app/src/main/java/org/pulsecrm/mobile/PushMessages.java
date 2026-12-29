@@ -33,6 +33,8 @@ public final class PushMessages extends FirebaseMessagingService {
             case "mail": return R.string.push_mail;
             case "task": return R.string.push_task;
             case "deal": return R.string.push_deal;
+            case "ticket": return R.string.push_ticket;
+            case "topic": return R.string.push_topic;
             case "test": return R.string.push_test;
             default: return R.string.push_general;
         }

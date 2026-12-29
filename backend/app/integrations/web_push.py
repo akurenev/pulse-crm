@@ -27,6 +27,7 @@ from app.integrations.models import (
 from app.integrations.secrets import SecretCipher, SecretCipherError
 from app.mail.models import MailAccount, MailFolder, MailMessage
 from app.models import DeliveryStatus, OutboxEvent, User
+from app.services.access import notification_target_access_allowed
 from app.services.jobs import SessionFactory
 
 MAX_ACTIVE_SUBSCRIPTIONS_PER_USER = 10
@@ -468,7 +469,8 @@ async def _enqueue_transport(
     target_entity_id: uuid.UUID | None = None,
 ) -> QueuedWebPushDelivery:
     if (target_entity_type is None) != (target_entity_id is None) or (
-        target_entity_type is not None and target_entity_type not in {"deal", "task"}
+        target_entity_type is not None
+        and target_entity_type not in {"deal", "task", "ticket", "topic"}
     ):
         raise ValueError("invalid web push target")
     due_at = scheduled_at or datetime.now(UTC)
@@ -604,6 +606,22 @@ def _truncate_utf8(value: str, maximum_bytes: int) -> str:
     return encoded[:maximum_bytes].decode("utf-8", errors="ignore")
 
 
+async def push_target_visible(
+    db: AsyncSession, delivery: NotificationDelivery, *, lock: bool = False
+) -> bool:
+    """MAX queue and review access can change independently of the employee's role."""
+    if delivery.target_entity_type not in {"ticket", "topic"}:
+        return True
+    return await notification_target_access_allowed(
+        db,
+        workspace_id=delivery.workspace_id,
+        recipient_id=delivery.recipient_id,
+        target_entity_type=delivery.target_entity_type,
+        target_entity_id=delivery.target_entity_id,
+        lock_max_target=lock,
+    )
+
+
 def push_url(delivery: NotificationDelivery) -> str:
     """Build only the UUID-based relative routes supported by the PWA."""
 
@@ -619,6 +637,10 @@ def push_url(delivery: NotificationDelivery) -> str:
         return f"/deals?deal={entity_id}"
     if delivery.target_entity_type == "task":
         return f"/tasks?task={entity_id}"
+    if delivery.target_entity_type == "ticket":
+        return f"/support?ticket={entity_id}"
+    if delivery.target_entity_type == "topic":
+        return f"/dialogs?topic={entity_id}"
     return DEFAULT_WEB_PUSH_URL
 
 
@@ -770,6 +792,8 @@ class WebPushSender:
         assert delivery.recipient_id is not None
         current_time = self.now()
         async with self.session_factory() as session:
+            if not await push_target_visible(session, delivery):
+                return (), None
             subscriptions = tuple(
                 (
                     await session.scalars(

@@ -159,7 +159,7 @@ export function PushNotificationSettings() {
   } else if (subscribed) {
     status = "Push-уведомления включены";
     statusTone = "on";
-    hint = "Новые письма и напоминания приходят на это устройство.";
+    hint = "На это устройство приходят напоминания и уведомления о письмах, диалогах и заявках.";
   }
 
   return (

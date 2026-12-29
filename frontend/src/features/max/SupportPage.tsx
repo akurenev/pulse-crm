@@ -189,9 +189,10 @@ function QueueList({ open }: { open: (id: string) => void }) {
   const list = usePages<Ticket>(queryPath("/tickets", {
     q, status: scope ? "open" : tab, scope, priority, queue_id: queue, sort: reverse ? "reverse" : "due",
   }));
+  const count = list.isLoading || list.isError ? "" : " " + list.items.length + (list.hasNextPage ? "+" : "");
   return <div className="page mx-page">
     <header className="page-header"><h1>Поддержка</h1>
-      <div className="mx-row"><button className="mx-narrow" aria-label="Фильтры" onClick={() => setShow(!show)}><ListFilter size={18} /></button>
+      <div className="mx-row"><button className="mx-filter-toggle" aria-label="Фильтры" aria-expanded={show} onClick={() => setShow(!show)}><ListFilter size={18} /></button>
         <Button variant="primary" onClick={() => setCreation(true)}><Plus size={16} /> Новая заявка</Button></div>
     </header>
     <div className={"mx-filters" + (show ? " mx-show" : "")}>
@@ -204,9 +205,16 @@ function QueueList({ open }: { open: (id: string) => void }) {
       </select></label>
     </div>
     <div className="mx-panel mx-table">
-      <div className="mx-tabs">{Object.entries(filters).map(([key, label]) => <button key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>
-        {label}{tab === key && !list.isLoading && !list.isError ? " " + list.items.length + (list.hasNextPage ? "+" : "") : ""}
-      </button>)}</div>
+      <div className="mx-tabs">
+        <label className="select-control">
+          <select aria-label="Фильтр заявок" value={tab} onChange={(e) => setTab(e.target.value)}>
+            {Object.entries(filters).map(([key, label]) => <option key={key} value={key}>{label}{tab === key && count}</option>)}
+          </select>
+        </label>
+        {Object.entries(filters).map(([key, label]) => <button key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>
+          {label}{tab === key && count}
+        </button>)}
+      </div>
       <div className="mx-ticket-row mx-columns"><span>Заявка и клиент</span><span>Статус</span><span>Приоритет</span><span>Исполнитель</span>
         <button className="mx-row" aria-pressed={reverse} onClick={() => setReverse(!reverse)}>Первый ответ <ArrowDownUp size={13} /></button></div>
       {action.error && <p role="alert">{action.error}</p>}

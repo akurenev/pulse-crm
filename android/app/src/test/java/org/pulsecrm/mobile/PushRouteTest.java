@@ -22,6 +22,21 @@ public class PushRouteTest {
         assertFalse(PushRoute.valid(null, null));
     }
 
+    @Test public void opensOnlyMatchingTicketAndTopicLinks() {
+        String id = java.util.UUID.randomUUID().toString();
+        String ticket = "/support?ticket=" + id;
+        String topic = "/dialogs?topic=" + id;
+        assertTrue(PushRoute.valid("ticket", ticket));
+        assertTrue(PushRoute.valid("topic", topic));
+        assertFalse(PushRoute.valid("ticket", topic));
+        assertFalse(PushRoute.valid("topic", ticket));
+        assertFalse(PushRoute.valid("ticket", "https://crm.example.com" + ticket));
+        assertFalse(PushRoute.valid("topic", topic + "&topic=" + id));
+        assertFalse(PushRoute.valid("ticket", ticket + "#fragment"));
+        assertFalse(PushRoute.valid("topic", "/dialogs?topic=demo"));
+        assertFalse(PushRoute.valid("ticket", "/support?ticket="));
+    }
+
     @Test public void rejectsMissingOrStaleBindings() {
         String first = java.util.UUID.randomUUID().toString().replace("-", "");
         String next = java.util.UUID.randomUUID().toString().replace("-", "");
@@ -36,7 +51,7 @@ public class PushRouteTest {
         assertNull(PushRoute.mailSubject("mail", ""));
         assertNull(PushRoute.mailSubject("mail", " \r\n\t\u00a0\u200b\u202e\u2066"));
         assertNull(PushRoute.mailSubject("mail", "Повреждено\ud800"));
-        for (String kind : new String[]{"general", "task", "deal", "test", "other", null}) {
+        for (String kind : new String[]{"general", "task", "deal", "ticket", "topic", "test", "other", null}) {
             assertNull(PushRoute.mailSubject(kind, "Тема"));
         }
     }

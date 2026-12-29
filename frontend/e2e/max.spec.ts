@@ -12,6 +12,42 @@ test("MAX navigation leads from the workspace to the review inbox and support qu
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy();
 });
 
+test("Support queue filters fit the panel and keep the selection across widths", async ({ page }) => {
+  await page.goto("/support");
+  const table = page.locator(".mx-table");
+  const picker = page.getByRole("combobox", { name: "Фильтр заявок" });
+  const checkWidth = async () => {
+    for (const element of [table, table.locator(".mx-tabs")]) {
+      expect(await element.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    }
+  };
+  await page.setViewportSize({ width: 320, height: 640 });
+  await expect(picker).toHaveValue("open");
+  await expect(picker.locator("option")).toHaveCount(6);
+  await picker.selectOption("closed");
+  await expect(table.getByText("Заявок нет")).toBeVisible();
+  await expect(picker.locator("option:checked")).toHaveText("Закрытые 0");
+  await checkWidth();
+
+  await page.getByRole("searchbox", { name: "Поиск по заявкам" }).fill("Касса не печатает");
+  await picker.selectOption("unassigned");
+  await expect(picker.locator("option:checked")).toHaveText("Без исполнителя 1");
+  await expect(table.getByRole("link", { name: /Касса не печатает/ })).toBeVisible();
+  await checkWidth();
+
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await expect(picker).toBeHidden();
+  await expect(table.getByRole("button", { name: "Без исполнителя 1" })).toHaveAttribute("aria-pressed", "true");
+  await table.getByRole("button", { name: "Мои" }).click();
+  await expect(table.getByText("Заявок нет")).toBeVisible();
+  await page.setViewportSize({ width: 721, height: 900 });
+  await expect(picker).toHaveValue("mine");
+  await expect(page.getByRole("searchbox", { name: "Поиск по заявкам" })).toHaveValue("Касса не печатает");
+  await picker.selectOption("open");
+  await expect(table.getByRole("link", { name: /Касса не печатает/ })).toBeVisible();
+  await checkWidth();
+});
+
 test("MAX channel selects the queue and limits local recognition to 30 minutes", async ({ page }) => {
   await page.goto("/settings");
   await page.getByRole("tab", { name: "Каналы" }).click();

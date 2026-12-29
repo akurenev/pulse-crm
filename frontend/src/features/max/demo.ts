@@ -109,6 +109,7 @@ export function requestDemo(path: string, body?: object) {
   const matches = (value: string) => value.toLowerCase().includes((query.get("q") ?? query.get("search") ?? "").toLowerCase());
   const filter = (key: string, value?: string | null) => !query.get(key) || query.get(key) === "all" || query.get(key) === value;
   const page = (items: unknown[]) => ({ items, next_cursor: null });
+  if (url === "/max/invites/public-links") return [{ name: "MAX", url: "https://max.example.test/demo_bot" }];
   if (url === "/topics/summary") return { dialogs: true, support: true, review: topics.filter((x) => x.kind === "review").length, unassigned: tickets.filter((x) => x.can_claim).length };
   if (url.includes("/support/queues")) {
     if (!body) return { items: url.startsWith("/admin") ? queues : queues.map(({ id, name }) => ({ id, name, can_manage: true })) };

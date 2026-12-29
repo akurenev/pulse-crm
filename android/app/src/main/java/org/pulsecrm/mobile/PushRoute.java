@@ -18,12 +18,16 @@ final class PushRoute {
             case "mail": return url.equals("/mail");
             case "test":
             case "general": return url.equals("/");
-            case "deal":
-            case "task":
-                String prefix = "/" + kind + "s?" + kind + "=";
-                return url.startsWith(prefix) && ID.matcher(url.substring(prefix.length())).matches();
+            case "ticket": return matches(url, "/support?ticket=");
+            case "topic": return matches(url, "/dialogs?topic=");
+            case "deal": return matches(url, "/deals?deal=");
+            case "task": return matches(url, "/tasks?task=");
             default: return false;
         }
+    }
+
+    private static boolean matches(String url, String prefix) {
+        return url.startsWith(prefix) && ID.matcher(url.substring(prefix.length())).matches();
     }
 
     static boolean bound(String current, String supplied) {

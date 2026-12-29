@@ -43,7 +43,7 @@ public class ServerTest {
     @Test public void onlyWorkspacePagesCanReplaceNativeAddressBar() {
         Server crm = Server.parse("https://crm.example.com");
         for (String path : new String[]{"", "/", "/mail", "/deals?deal=demo", "/tasks?task=demo",
-                "/contacts/", "/settings", "/activity"}) {
+                "/contacts/", "/settings", "/activity", "/more", "/dialogs?topic=demo", "/support?ticket=demo"}) {
             assertTrue(path, crm.isWorkspacePage(crm.origin + path));
         }
         for (String path : new String[]{"/login", "/login?from=/mail", "/mcp/consent",
@@ -52,6 +52,7 @@ public class ServerTest {
         }
         assertFalse(crm.isWorkspacePage(null));
         assertFalse(crm.isWorkspacePage("https://crm.example.org/mail"));
+        assertFalse(crm.isWorkspacePage("https://crm.example.org/support?ticket=demo"));
         assertFalse(crm.isWorkspacePage("https://crm.example.com:8443/mail"));
         assertFalse(crm.isWorkspacePage("http://crm.example.com/mail"));
     }

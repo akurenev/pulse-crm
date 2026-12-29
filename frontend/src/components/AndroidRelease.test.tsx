@@ -1,10 +1,11 @@
 // @vitest-environment-options {"url":"https://crm.example.com"}
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api, ApiError } from "../lib/api";
+import AndroidUpdateBanner from "./AndroidUpdateBanner";
 import AndroidRelease from "./AndroidRelease";
 
 const session = vi.hoisted(() => ({ workspace: { id: "demo" }, user: { role: "employee" } }));
@@ -107,5 +108,56 @@ describe("Android release", () => {
     await user.click(link);
     expect(screen.queryByRole("link")).toBeNull();
     expect(screen.getByText(/в браузере телефона/)).toBeVisible();
+  });
+});
+
+describe("Android update banner", () => {
+  function banner(agent: string) {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(agent);
+    const client = new QueryClient();
+    render(<QueryClientProvider client={client}><AndroidUpdateBanner /></QueryClientProvider>);
+    return client;
+  }
+
+  it("offers a signed release to legacy apps and opens the existing download dialog on request", async () => {
+    const user = userEvent.setup();
+    const postMessage = vi.fn();
+    vi.stubGlobal("PulseDownload", { postMessage });
+    banner("Mobile PulseAndroid/1.1");
+    expect(await screen.findByRole("status")).toHaveTextContent("Доступна версия 1.2");
+    expect(postMessage).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Обновить" }));
+    expect(await screen.findByRole("link", { name: "Скачать APK" })).toHaveAttribute("href", url);
+    expect(postMessage).not.toHaveBeenCalled();
+  });
+
+  it("uses build codes and only dismisses the offered version", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.get).mockResolvedValue({ ...release, version_code: 6, version_name: "1.4" });
+    const client = banner("Mobile PulseAndroid/1.4 PulseBuild/5");
+    await user.click(await screen.findByRole("button", { name: "Напомнить при следующем запуске" }));
+    expect(screen.queryByRole("status")).toBeNull();
+    await act(async () => {
+      client.setQueryData(["android-release", "demo"], { ...release, version_code: 7, version_name: "1.5" });
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent("Доступна версия 1.5");
+  });
+
+  it.each([
+    ["PulseAndroid/1.2", release],
+    ["PulseAndroid/1.4 PulseBuild/5", release],
+    ["PulseAndroid/1.4 PulseBuild/5", null],
+    ["PulseAndroid/1.0", { ...release, download_path: "https://example.org/untrusted.apk" }],
+  ])("does not offer missing, older, current or invalid releases to %s", async (agent, published) => {
+    vi.mocked(api.get).mockResolvedValue(published);
+    const client = banner(agent);
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(screen.queryByRole("button", { name: "Обновить" })).toBeNull();
+  });
+
+  it("does not poll from a browser", () => {
+    banner("Android Mobile Safari");
+    expect(api.get).not.toHaveBeenCalled();
+    expect(screen.queryByRole("status")).toBeNull();
   });
 });

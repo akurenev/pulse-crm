@@ -1,0 +1,32 @@
+.android-update {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 56px;
+  padding: 6px 10px 6px 16px;
+  border-bottom: 1px solid #d7d4ff;
+  background: var(--accent-soft);
+  color: #3831a3;
+  font-size: 14px;
+  font-weight: 620;
+  line-height: 1.3;
+}
+.android-update > svg { flex: none; }
+.android-update span { flex: 1; overflow-wrap: anywhere; }
+.android-update .button { min-height: 38px; }
+.android-update .icon-button { width: 42px; height: 42px; flex: none; }
+.app-shell:has(> .android-update):has(.mail-page, .mx-page) {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+}
+.app-shell:has(> .android-update) > .app-content:has(.mail-page, .mx-page) {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+.android-update + .app-content .mx-page.page { height: 100%; }
+@media (max-width: 360px) {
+  .android-update { padding-inline: 12px 4px; gap: 4px; font-size: 13px; }
+  .android-update > svg { display: none; }
+}

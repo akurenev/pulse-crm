@@ -32,7 +32,8 @@ final class Server {
         String path = uri.getRawPath();
         if (path.length() > 1 && path.endsWith("/")) path = path.substring(0, path.length() - 1);
         return switch (path) {
-            case "", "/", "/deals", "/contacts", "/tasks", "/mail", "/activity", "/settings" -> true;
+            case "", "/", "/deals", "/contacts", "/tasks", "/mail", "/activity", "/settings",
+                    "/more", "/dialogs", "/support" -> true;
             default -> false;
         };
     }

@@ -32,9 +32,10 @@ import {
   Webhook,
   X,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 
 import AndroidRelease from "../components/AndroidRelease";
+import { PublicBotLink } from "../features/max/PublicBotLink";
 import { MaxEditor, QueueSettings } from "../features/max/Settings";
 import { Button } from "../components/Button";
 import { contacts as demoContacts } from "../data/demo";
@@ -77,7 +78,7 @@ const DEMO_NOW = "2026-08-28T08:00:00+05:00";
 const demoChannels: ApiChannelConnection[] = [
   { id: "demo-email", kind: "email", name: "Общая почта", status: "active", settings: { address: "sales@example.com" }, default_pipeline_id: "pipeline-repeat-sales", default_stage_id: "new", default_assignee_id: null, has_credentials: true, last_healthcheck_at: DEMO_NOW, last_error: null, version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW },
   { id: "demo-telegram", kind: "telegram", name: "Telegram", status: "active", settings: { username: "@pulse_sales_bot" }, default_pipeline_id: "pipeline-repeat-sales", default_stage_id: "new", default_assignee_id: null, has_credentials: true, last_healthcheck_at: DEMO_NOW, last_error: null, version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW },
-  { id: "demo-max", kind: "max", name: "MAX", status: "active", settings: { max_mode: "mixed", max_queue_id: "help", max_asr_enabled: true, max_asr_minutes: 10 }, default_pipeline_id: "pipeline-repeat-sales", default_stage_id: "new", default_assignee_id: "user-ak", has_credentials: true, last_healthcheck_at: null, last_error: null, version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW },
+  { id: "demo-max", max_public_url: "https://max.example.test/demo_bot", kind: "max", name: "MAX", status: "active", settings: { max_mode: "mixed", max_queue_id: "help", max_asr_enabled: true, max_asr_minutes: 10 }, default_pipeline_id: "pipeline-repeat-sales", default_stage_id: "new", default_assignee_id: "user-ak", has_credentials: true, last_healthcheck_at: null, last_error: null, version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW },
 ];
 
 const demoWebhooks: ApiWebhookEndpoint[] = [
@@ -673,16 +674,20 @@ export function MaxIntegration({ pipelines, currentPipelineId, routingLoading }:
         </div>
       ) : query.isLoading ? <p role="status">Проверяем подключение MAX…</p> : <>
         {bots.map((bot) => (
-          <button type="button" key={bot.id} className="channel-row" aria-label={`Настроить бота MAX · ${bot.name}`}
-            onClick={() => setEditor(bot)}>
-            <span className="channel-icon"><MessageCircle size={19} /></span>
-            <span>
-              <strong>{bot.name}</strong>
-              <small>{bot.settings.max_mode === "mixed" ? "По выбору клиента" : bot.settings.max_mode === "support" ? "В заявки" : bot.settings.max_mode === "sales" ? "В сделки" : "Прежний режим"}</small>
-              {bot.last_error && <small className="settings-inline-error">{bot.last_error}</small>}
-            </span>
-            <StatusPill status={bot.status} /><ChevronRight size={18} aria-hidden="true" />
-          </button>
+          <Fragment key={bot.id}>
+            <button type="button" className="channel-row" aria-label={`Настроить бота MAX · ${bot.name}`}
+              onClick={() => setEditor(bot)}>
+              <span className="channel-icon"><MessageCircle size={19} /></span>
+              <span>
+                <strong>{bot.name}</strong>
+                <small>{bot.settings.max_mode === "mixed" ? "По выбору клиента" : bot.settings.max_mode === "support" ? "В заявки" : bot.settings.max_mode === "sales" ? "В сделки" : "Прежний режим"}</small>
+                {bot.last_error && <small className="settings-inline-error">{bot.last_error}</small>}
+              </span>
+              <StatusPill status={bot.status} /><ChevronRight size={18} aria-hidden="true" />
+            </button>
+            {bot.status === "active" && bot.max_public_url &&
+              <PublicBotLink key={bot.max_public_url} name="Ссылка для клиентов" url={bot.max_public_url} />}
+          </Fragment>
         ))}
         <div className="integration-settings__actions">
           <Button compact variant={bots.length ? "secondary" : "primary"} disabled={disabled} onClick={() => setEditor("new")}>

@@ -12,6 +12,7 @@ import sqlalchemy as sa
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.integrations.inbound import _insert_for
 from app.integrations.models import (
     Conversation,
     ConversationStatus,
@@ -34,6 +35,7 @@ from app.integrations.topic_models import (
 from app.integrations.topic_models import (
     SupportTicket as Ticket,
 )
+from app.integrations.web_push import enqueue_web_push_delivery
 from app.models import (
     Deal,
     DeliveryStatus,
@@ -247,6 +249,60 @@ def make_buttons(
     return buttons
 
 
+async def _notice(
+    db: AsyncSession,
+    *,
+    workspace: UUID,
+    user: UUID,
+    kind: str,
+    target: UUID,
+    key: str,
+    subject: str,
+    body: str,
+    now: datetime,
+) -> None:
+    # One bell per event, even on replay. Each subscribed transport gets its own retry job.
+    delivery_id = await db.scalar(
+        _insert_for(db, NotificationDelivery)
+        .values(
+            workspace_id=workspace,
+            recipient_id=user,
+            recipient_address="internal",
+            audience=NotificationAudience.employee,
+            channel="in_app_only",
+            target_entity_type=kind,
+            target_entity_id=target,
+            dedupe_key=key,
+            subject=subject,
+            body=body,
+            status=DeliveryStatus.delivered,
+            delivered_at=now,
+        )
+        .on_conflict_do_nothing(index_elements=["workspace_id", "dedupe_key"])
+        .returning(NotificationDelivery.id)
+    )
+    if not delivery_id:
+        return
+    db.add(
+        RealtimeEvent(
+            workspace_id=workspace,
+            event_type="notification.delivered",
+            payload={"recipient_id": str(user), "delivery_id": str(delivery_id)},
+        )
+    )
+    await enqueue_web_push_delivery(
+        db,
+        workspace_id=workspace,
+        user_id=user,
+        subject="Поддержка MAX" if kind == "ticket" else "Диалоги MAX",
+        body="Обновление заявки" if kind == "ticket" else "Выберите тему входящего сообщения",
+        dedupe_key=f"push:max:{delivery_id}",
+        target_entity_type=kind,
+        target_entity_id=target,
+        scheduled_at=now,
+    )
+
+
 async def ticket_notice(db: AsyncSession, ticket: Ticket, subject: str, key: str) -> None:
     # Notifications are materialized only for current queue members and scoped again on read.
     recipients = await db.scalars(
@@ -261,28 +317,16 @@ async def ticket_notice(db: AsyncSession, ticket: Ticket, subject: str, key: str
         )
     )
     for user in recipients:
-        item = NotificationDelivery(
-            workspace_id=ticket.workspace_id,
-            recipient_id=user,
-            recipient_address="internal",
-            audience=NotificationAudience.employee,
-            channel="in_app_only",
-            target_entity_type="ticket",
-            target_entity_id=ticket.id,
-            dedupe_key=f"support:{ticket.id}:{key}:{user}",
+        await _notice(
+            db,
+            workspace=ticket.workspace_id,
+            user=user,
+            kind="ticket",
+            target=ticket.id,
+            key=f"support:{ticket.id}:{key}:{user}",
             subject=subject,
             body=f"Заявка №{ticket.number} в разделе «Поддержка»",
-            status=DeliveryStatus.delivered,
-            delivered_at=utcnow(),
-        )
-        db.add(item)
-        await db.flush()
-        db.add(
-            RealtimeEvent(
-                workspace_id=ticket.workspace_id,
-                event_type="notification.delivered",
-                payload={"recipient_id": str(user), "delivery_id": str(item.id)},
-            )
+            now=utcnow(),
         )
 
 
@@ -486,28 +530,16 @@ async def remind_unrouted(db: AsyncSession, now: datetime) -> None:
         )
         if not user:
             continue
-        item = NotificationDelivery(
-            workspace_id=topic.workspace_id,
-            recipient_id=user,
-            recipient_address="internal",
-            audience=NotificationAudience.employee,
-            channel="in_app_only",
-            target_entity_type="topic",
-            target_entity_id=topic.id,
-            dedupe_key=f"review:{topic.id}",
+        await _notice(
+            db,
+            workspace=topic.workspace_id,
+            user=user,
+            kind="topic",
+            target=topic.id,
+            key=f"review:{topic.id}",
             subject="Выберите тему диалога MAX",
             body="Не разобрано входящее сообщение",
-            status=DeliveryStatus.delivered,
-            delivered_at=now,
-        )
-        db.add(item)
-        await db.flush()
-        db.add(
-            RealtimeEvent(
-                workspace_id=topic.workspace_id,
-                event_type="notification.delivered",
-                payload={"recipient_id": str(user), "delivery_id": str(item.id)},
-            )
+            now=now,
         )
 
 

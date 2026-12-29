@@ -157,6 +157,7 @@ async def notification_target_access_allowed(
     recipient_id: uuid.UUID | None,
     target_entity_type: str | None,
     target_entity_id: uuid.UUID | None,
+    lock_max_target: bool = False,
 ) -> bool:
     """Authorize a materialized internal notification target at delivery time."""
 
@@ -173,31 +174,43 @@ async def notification_target_access_allowed(
     )
     if role is None:
         return False
-    if target_entity_type == "topic":
-        from app.integrations.topic_models import ConversationTopic
-        from app.integrations.topics import topic_scope
-
-        return bool(
-            await db.scalar(
-                sa.select(ConversationTopic.id).where(
-                    ConversationTopic.id == target_entity_id,
-                    ConversationTopic.kind == "review",
-                    topic_scope(workspace_id, recipient_id, role),
-                )
-            )
+    if target_entity_type in {"topic", "ticket"}:
+        from app.integrations.topic_models import (
+            ConversationTopic,
+            QueueMember,
+            SupportQueue,
+            SupportTicket,
         )
-    if target_entity_type == "ticket":
-        from app.integrations.topic_models import SupportTicket
-        from app.integrations.topics import ticket_access
+        from app.integrations.topics import ticket_access, topic_scope
 
-        return bool(
-            await db.scalar(
-                sa.select(SupportTicket.id).where(
+        if target_entity_type == "topic":
+            target = sa.select(ConversationTopic.id).where(
+                ConversationTopic.id == target_entity_id,
+                ConversationTopic.kind == "review",
+                topic_scope(workspace_id, recipient_id, role),
+            )
+        else:
+            # Include the membership row in the lock, not only in the EXISTS
+            # predicate. Duty users can open the redacted card of a free ticket.
+            target = (
+                sa.select(SupportTicket.id)
+                .join(ConversationTopic, ConversationTopic.id == SupportTicket.topic_id)
+                .join(SupportQueue, SupportQueue.id == SupportTicket.queue_id)
+                .join(QueueMember, QueueMember.queue_id == SupportQueue.id)
+                .where(
                     SupportTicket.id == target_entity_id,
+                    ConversationTopic.workspace_id == workspace_id,
+                    ConversationTopic.kind == "support",
+                    ConversationTopic.archived.is_(False),
+                    SupportQueue.workspace_id == workspace_id,
+                    QueueMember.workspace_id == workspace_id,
+                    QueueMember.user_id == recipient_id,
                     ticket_access(workspace_id, recipient_id, list_free=True),
                 )
             )
-        )
+        if lock_max_target:
+            target = target.with_for_update(read=True)
+        return await db.scalar(target) is not None
     if role is not Role.employee:
         return True
     if target_entity_id is None:

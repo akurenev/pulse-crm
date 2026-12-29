@@ -115,17 +115,25 @@
 .mx-options label span { flex: 1; min-width: 0; }
 .mx-options small { margin-top: 3px; }
 .mx-modal input:is([type=checkbox],[type=radio]), .mx-settings input { accent-color: var(--accent); }
+.mx-filter-toggle { display: none; }
 .mx-filters { display: flex; gap: 12px; margin: 2px 0 22px; }
 .mx-filters .mx-search { width: 345px; max-width: 100%; }
-.mx-table { flex: 0 1 auto; overflow: auto; }
-.mx-table .mx-tabs { padding-inline: 8px; position: sticky; top: 0; background: white; z-index: 2; }
+.mx-table { flex: 0 1 auto; overflow: auto; container-type: inline-size; }
+.mx-table .mx-tabs { padding-inline: 8px; position: sticky; top: 0; background: white; z-index: 2; flex-wrap: wrap; overflow: visible; }
 .mx-table .mx-tabs button { padding: 0 18px; min-height: 50px; }
+.mx-table .select-control { display: none; width: 100%; }
+@container (max-width: 760px) {
+  .mx-table .mx-tabs { padding: 0; }
+  .mx-table .mx-tabs button { display: none; }
+  .mx-table .select-control { display: block; }
+  .mx-table .select-control select { min-height: 48px; border: 0; border-radius: 0; color: var(--accent); font-size: 16px; outline-offset: -3px; }
+}
 .mx-ticket-row { position: relative; display: grid; gap: 10px; align-items: center; grid-template-columns: minmax(200px,2.3fr) minmax(106px,1fr) minmax(90px,.9fr) minmax(102px,1fr) minmax(145px,1.1fr) 16px; padding: 16px 20px; border-bottom: 1px solid var(--border); font-size: 13px; }
 .mx-ticket-row:last-child { border-bottom: 0; }
 .mx-ticket-row:not(.mx-columns):is(:hover,:focus-within) { background: #f5f4ff; box-shadow: inset 3px 0 var(--accent); }
 .mx-ticket-row > .button { position: relative; z-index: 1; color: var(--accent); width: fit-content; }
 .mx-ticket-link { display: flex; gap: 14px; overflow-wrap: anywhere; }
-.mx-ticket-link > span { color: var(--accent); font-weight: 600; }
+.mx-ticket-link > span { color: var(--accent); font-weight: 600; flex-shrink: 0; max-width: 40%; }
 .mx-ticket-link strong { font-size: 14px; font-weight: 680; }
 .mx-ticket-link small { margin-top: 6px; }
 .mx-ticket-link::after { content: ""; position: absolute; inset: 0; }
@@ -164,10 +172,13 @@
   .mx-side { display: none; }
   .mx-side.mx-side-open { display: flex; position: absolute; inset: 0 0 0 auto; width: min(360px,100%); background: white; z-index: 1; box-shadow: var(--shadow); }
   .mx-narrow { display: inline-flex; }
-  .mx-ticket-row { grid-template-columns: minmax(175px,2fr) 106px 100px 145px 16px; }
+  .mx-ticket-row { grid-template-columns: minmax(0,1fr) 110px 94px 145px 16px; padding-inline: 12px; }
   .mx-ticket-row > :nth-child(3) { display: none; }
   .mx-settings .mx-options { grid-template-columns: 1fr; }
   .mx-chat > .mx-alert { cursor: pointer; }
+}
+@media (min-width: 721px) {
+  .mx-filters .field { flex-shrink: 0; max-width: 28%; }
 }
 @media (max-width: 720px) {
   .mx-page.page { height: calc(100dvh - 150px); min-height: 420px; padding: 12px; }
@@ -197,10 +208,11 @@
   .mx-ticket-head > span, .mx-ticket-head .button svg { display: none; }
   .mx-ticket-head .button { padding-inline: 8px; min-height: 34px; font-size: 12px; }
   .mx-ticket-head .mx-row { gap: 6px; }
+  .mx-filter-toggle { display: inline-grid; place-items: center; width: 44px; min-height: 44px; margin-left: -10px; }
+  .mx-filter-toggle[aria-expanded=true] { color: var(--accent); }
   .mx-filters { flex-direction: column; margin: 0 0 10px; }
   .mx-filters:not(.mx-show) .field { display: none; }
   .mx-filters .mx-search { width: 100%; }
-  .mx-table .mx-tabs button { min-height: 41px; padding: 0 8px; font-size: 12px; }
   .mx-ticket-row { grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 4px 7px; padding: 12px; }
   .mx-ticket-link { grid-column: 1/-1; gap: 8px; }
   .mx-ticket-link small { margin: 3px 0; }
@@ -254,4 +266,17 @@
   .mx-integration .channel-row .channel-icon { display: none; }
   .mx-integration .channel-row > .status-pill { max-width: 115px; white-space: normal; }
   .settings-quick-actions { flex-wrap: wrap; }
+}
+
+.mx-public-link { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
+.mx-public-link .field { flex: 1 1 185px; min-width: 0; }
+.mx-public-link .field input { min-width: 0; width: 100%; color: var(--accent); }
+.mx-public-link .button { min-height: 42px; }
+.mx-public-link small { flex-basis: 100%; color: var(--muted); }
+.mx-public-link small:empty { display: none; }
+@media (max-width: 360px) {
+  .mx-dialog-actions .button { padding-inline: 8px; }
+}
+@media (max-width: 520px) {
+  .mx-public-link .field, .mx-public-link .button { flex-basis: 100%; }
 }
