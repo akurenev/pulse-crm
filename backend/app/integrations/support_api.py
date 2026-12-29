@@ -106,6 +106,7 @@ async def queue_names(
     stmt = sa.select(SupportQueue).where(SupportQueue.workspace_id == ws)
     if context.role == Role.employee:
         destinations = set(roles)
+        queue_id: str | None
         for queue_id in await db.scalars(
             sa.select(ChannelConnection.settings["max_queue_id"].as_string()).where(
                 ChannelConnection.workspace_id == ws, ChannelConnection.kind == ChannelKind.max

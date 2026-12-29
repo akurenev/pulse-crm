@@ -115,6 +115,8 @@ async def migrate_connection(db: AsyncSession, connection: ChannelConnection) ->
             )
         )
         for mid, payload in rows:
+            if not isinstance(mid, UUID) or not isinstance(payload, dict):
+                continue
             try:
                 links.setdefault(mid, set()).add(UUID(str(payload["deal_id"])))
             except (KeyError, ValueError, TypeError):

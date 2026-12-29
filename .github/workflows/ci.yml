@@ -188,13 +188,21 @@ jobs:
         with:
           context: .
           file: Dockerfile
+          platforms: linux/amd64
           load: true
           push: false
           tags: pulse-crm:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Verify native AMD64 runner and runtime image
+        run: |
+          test "$(uname -m)" = x86_64
+          docker image inspect --format '{{.Os}}/{{.Architecture}}' pulse-crm:ci | grep -x linux/amd64
       - name: Test offline tinyasr and Linux media sandbox
         run: sh scripts/smoke_tinyasr.sh pulse-crm:ci --self-test
+      - name: Transcribe synthetic Russian speech with offline tinyasr on AMD64
+        timeout-minutes: 8
+        run: bash scripts/ci_tinyasr_speech.sh pulse-crm:ci
       - name: Test production entrypoint, migrations and health checks
         timeout-minutes: 5
         run: sh scripts/smoke_container.sh pulse-crm:ci
