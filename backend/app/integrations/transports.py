@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import imaplib
 import json
 import logging
@@ -40,8 +41,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from email.utils import make_msgid
+from pathlib import Path
 from typing import Any, TypeVar, cast
 
+import certifi
 import httpx
 
 from app.config import get_settings
@@ -72,6 +75,27 @@ T = TypeVar("T")
 
 class ChannelTransportError(RuntimeError):
     """A provider operation failed without exposing credential material."""
+
+
+class MaxCertificateError(ChannelTransportError):
+    """The provider certificate could not be verified."""
+
+
+class MaxAuthorizationError(ChannelTransportError):
+    """The provider rejected the credentials or API permissions."""
+
+
+def max_api_tls_context() -> ssl.SSLContext:
+    # Public CA from https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt
+    # Trust only this certificate from the package, on the MAX API transport alone.
+    path = Path(__file__).with_name("russian_trusted_root_ca.crt")
+    der = ssl.PEM_cert_to_DER_cert(path.read_text(encoding="ascii"))
+    expected = "d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31"
+    if hashlib.sha256(der).hexdigest() != expected:
+        raise ValueError("Unexpected MAX root CA fingerprint")
+    context = ssl.create_default_context(cafile=certifi.where())
+    context.load_verify_locations(cadata=der)
+    return context
 
 
 class ChannelCredentialsError(ValueError):
@@ -350,8 +374,14 @@ class MaxHTTPTransport:
                     json=json_body,
                     follow_redirects=False,
                 )
+        except httpx.ConnectError as exc:
+            if "CERTIFICATE_VERIFY_FAILED" in str(exc):
+                raise MaxCertificateError("MAX certificate verification failed") from None
+            raise ChannelTransportError("MAX connection failed") from None
         except (httpx.HTTPError, httpx.InvalidURL):
             raise ChannelTransportError("MAX API request failed") from None
+        if path in ("/me", "/subscriptions") and response.status_code in (401, 403):
+            raise MaxAuthorizationError("MAX authorization failed") from None
         # Never retry 5xx, an invalid response or a network timeout on POST /messages
         # automatically. MAX might already have recorded the outgoing message.
         if path == "/messages" and 400 <= response.status_code < 500:
@@ -907,6 +937,7 @@ class ChannelAdapterFactory:
         self._http_client = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(http_timeout_seconds),
             follow_redirects=False,
+            mounts={MAX_API_ROOT: httpx.AsyncHTTPTransport(verify=max_api_tls_context())},
         )
 
     def build(self, connection: ChannelConnection) -> ChannelAdapter:

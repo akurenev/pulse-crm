@@ -69,7 +69,7 @@ RUN python -m pip install --no-cache-dir /tmp/wheels/* \
 COPY --chown=pulse:pulse backend/ ./backend/
 COPY --from=frontend-builder --chown=pulse:pulse /src/frontend/dist/ ./backend/static/
 COPY --chown=pulse:pulse scripts/docker-entrypoint.sh scripts/run_migrations.py ./scripts/
-COPY scripts/container_health.py ./scripts/
+COPY scripts/container_health.py scripts/smoke_max_workflow.py ./scripts/
 RUN chmod +x /app/scripts/docker-entrypoint.sh
 
 USER pulse

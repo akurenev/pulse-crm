@@ -26,3 +26,5 @@ SHA
         -nostdin -v error -i pipe:0 -c:a libopus -f ogg pipe:1 <ru.wav >ru.ogg
 )
 sh "$scripts/smoke_tinyasr.sh" "$image" "$tmp/ru.ogg"
+docker run --rm -i --pull=never --network=none --entrypoint python "$image" \
+    -I /app/scripts/smoke_max_workflow.py --speech - < "$tmp/ru.ogg"

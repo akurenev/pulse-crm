@@ -142,16 +142,18 @@ function demoRule(name: string, eventType: string, channel: ApiNotificationChann
 
 export default function SettingsPage() {
   const { pipeline, pipelines, deals, loading } = useCrm();
+  const [section, setSection] = useState("pipelines");
+  const integrations = useRef<HTMLButtonElement>(null);
   return (
     <div className="page settings-page">
       <header className="page-header"><div><h1>Настройки</h1><p>Воронки, поля, каналы, интеграции, уведомления и импорт</p></div></header>
-      <Tabs.Root defaultValue="pipelines" orientation="vertical" className="settings-layout">
+      <Tabs.Root value={section} onValueChange={setSection} orientation="vertical" className="settings-layout">
         <Tabs.List className="settings-nav" aria-label="Разделы настроек">
           <Tabs.Trigger value="pipelines"><Settings2 size={18} /> Воронки и поля</Tabs.Trigger>
           <Tabs.Trigger value="users"><Users size={18} /> Пользователи</Tabs.Trigger>
           <Tabs.Trigger value="channels"><MessageCircle size={18} /> Каналы</Tabs.Trigger>
           <Tabs.Trigger value="queues"><Headset size={18} /> Очереди поддержки</Tabs.Trigger>
-          <Tabs.Trigger value="integrations"><Plug size={18} /> Интеграции</Tabs.Trigger>
+          <Tabs.Trigger ref={integrations} value="integrations"><Plug size={18} /> Интеграции</Tabs.Trigger>
           <Tabs.Trigger value="notifications"><ShieldCheck size={18} /> Оповещения</Tabs.Trigger>
           <Tabs.Trigger value="import"><Database size={18} /> Импорт</Tabs.Trigger>
           <Tabs.Trigger value="android"><Smartphone size={18} /> Android</Tabs.Trigger>
@@ -159,10 +161,11 @@ export default function SettingsPage() {
         <div className="settings-content">
           <Tabs.Content value="pipelines"><PipelinesPanel currentPipeline={pipeline} dealsCount={deals.length} /></Tabs.Content>
           <Tabs.Content value="users"><InviteUsersPanel /></Tabs.Content>
-          <Tabs.Content value="channels"><ChannelsPanel pipelines={pipelines} currentPipelineId={pipeline.id} routingLoading={loading} /></Tabs.Content>
+          <Tabs.Content value="channels"><ChannelsPanel openMax={() => { setSection("integrations"); integrations.current?.focus(); }} pipelines={pipelines} currentPipelineId={pipeline.id} routingLoading={loading} /></Tabs.Content>
           <Tabs.Content value="queues"><QueuePanel /></Tabs.Content>
           <Tabs.Content value="integrations">
             <SettingsHeading title="Интеграции" description="Подключения к внешним сервисам" />
+            <MaxIntegration pipelines={pipelines} currentPipelineId={pipeline.id} routingLoading={loading} />
             <DaDataSettings />
             <McpSettings />
           </Tabs.Content>
@@ -600,18 +603,109 @@ function RequiredFieldsForm({ pipelineName, stage, customFields, initialFields, 
   );
 }
 
-export function ChannelsPanel({ pipelines, currentPipelineId, routingLoading, requireLoadedRouting = remoteEnabled }: { pipelines: Pipeline[]; currentPipelineId: string; routingLoading: boolean; requireLoadedRouting?: boolean }) {
+interface RoutingProps {
+  pipelines: Pipeline[];
+  currentPipelineId: string;
+  routingLoading: boolean;
+}
+
+function useChannels() {
+  const [local, setLocal] = useState(demoChannels);
+  const query = useQuery({
+    queryKey: ["settings", "channels"],
+    queryFn: () => api.get<ApiChannelConnection[]>("/admin/integrations/channels"),
+    enabled: remoteEnabled,
+  });
+  function saveDemo(saved: ApiChannelConnection) {
+    setLocal((items) => items.some((item) => item.id === saved.id)
+      ? items.map((item) => item.id === saved.id ? saved : item) : [saved, ...items]);
+  }
+  return { query, items: remoteEnabled ? query.data ?? [] : local, saveDemo };
+}
+
+export function MaxIntegration({ pipelines, currentPipelineId, routingLoading }: RoutingProps) {
+  const { query, items, saveDemo } = useChannels();
+  const bots = items.filter((channel) => channel.kind === "max");
+  const [editor, setEditor] = useState<ApiChannelConnection | "new" | null>(null);
+  const [conflict, setConflict] = useState("");
+  const assignees = useAssignableUsers(editor ? undefined : []);
+  const card = useRef<HTMLElement>(null);
+  const hasStage = pipelines.some((pipeline) => routableStages(pipeline).length);
+  const disabled = routingLoading || !hasStage;
+
+  function close() {
+    setEditor(null);
+    setConflict("");
+    card.current?.focus();
+  }
+  async function refresh(id: string) {
+    const result = await query.refetch();
+    const current = result.data?.find((item) => item.id === id && item.kind === "max");
+    if (result.isError || !current) {
+      setConflict("Не удалось обновить подключение. Закройте форму и повторите загрузку.");
+      return;
+    }
+    setEditor(current);
+    setConflict("Подключение уже изменено. Проверьте актуальные настройки перед сохранением.");
+  }
+
+  return (
+    <section ref={card} tabIndex={-1} className="integration-settings mx-integration" aria-labelledby="max-title">
+      <header>
+        <span className="import-panel__icon"><Bot size={25} /></span>
+        <div>
+          <h3 id="max-title">MAX</h3>
+          <p>Один бот для продаж и техподдержки. Голосовые сообщения распознаёт tinyasr на сервере CRM.</p>
+        </div>
+        {!query.isLoading && !query.isError && !editor && !bots.length && <span className="status-pill">Не подключено</span>}
+      </header>
+      {routingLoading ? <p role="status">Загружаем воронки…</p> : !hasStage && <p role="alert">Для настройки MAX нужна воронка с открытым этапом.</p>}
+      {conflict && <p role="alert">{conflict}</p>}
+      {editor ? (
+        <MaxEditor key={editor === "new" ? "new" : editor.id + ":" + editor.version}
+          channel={editor === "new" ? undefined : editor} pipelines={pipelines} defaultPipelineId={currentPipelineId}
+          users={assignees.users} routingDisabled={disabled} onCancel={close} onConflict={refresh}
+          onCreated={(saved) => { if (!remoteEnabled) saveDemo(saved); close(); }} />
+      ) : query.isError ? (
+        <div className="integration-settings__actions">
+          <span role="alert">Не удалось загрузить подключения MAX.</span>
+          <Button compact onClick={() => void query.refetch()}>Повторить</Button>
+        </div>
+      ) : query.isLoading ? <p role="status">Проверяем подключение MAX…</p> : <>
+        {bots.map((bot) => (
+          <button type="button" key={bot.id} className="channel-row" aria-label={`Настроить бота MAX · ${bot.name}`}
+            onClick={() => setEditor(bot)}>
+            <span className="channel-icon"><MessageCircle size={19} /></span>
+            <span>
+              <strong>{bot.name}</strong>
+              <small>{bot.settings.max_mode === "mixed" ? "По выбору клиента" : bot.settings.max_mode === "support" ? "В заявки" : bot.settings.max_mode === "sales" ? "В сделки" : "Прежний режим"}</small>
+              {bot.last_error && <small className="settings-inline-error">{bot.last_error}</small>}
+            </span>
+            <StatusPill status={bot.status} /><ChevronRight size={18} aria-hidden="true" />
+          </button>
+        ))}
+        <div className="integration-settings__actions">
+          <Button compact variant={bots.length ? "secondary" : "primary"} disabled={disabled} onClick={() => setEditor("new")}>
+            <Plus size={16} />{bots.length ? "Подключить другого бота" : "Подключить бота MAX"}
+          </Button>
+          {!bots.length && <p>Для приёма заявок сначала создайте очередь в разделе «Очереди поддержки».</p>}
+        </div>
+      </>}
+    </section>
+  );
+}
+
+export function ChannelsPanel({ pipelines, currentPipelineId, routingLoading, requireLoadedRouting = remoteEnabled, openMax }: RoutingProps & { requireLoadedRouting?: boolean; openMax?: () => void }) {
   const [editor, setEditor] = useState<"channel" | "webhook" | "form" | null>(null);
   const [editingChannel, setEditingChannel] = useState<ApiChannelConnection | null>(null);
-  const [localChannels, setLocalChannels] = useState(demoChannels);
+  const { query: channelsQuery, items, saveDemo } = useChannels();
+  const channels = items.filter((channel) => channel.kind !== "max");
   const [localWebhooks, setLocalWebhooks] = useState(demoWebhooks);
   const [localForms, setLocalForms] = useState(demoForms);
   const [webhookSecret, setWebhookSecret] = useState<ApiWebhookEndpointCreated | null>(null);
   const [actionError, setActionError] = useState("");
-  const channelsQuery = useQuery({ queryKey: ["settings", "channels"], queryFn: () => api.get<ApiChannelConnection[]>("/admin/integrations/channels"), enabled: remoteEnabled });
   const formsQuery = useQuery({ queryKey: ["settings", "forms"], queryFn: () => api.get<ApiHtmlForm[]>("/admin/integrations/forms"), enabled: remoteEnabled });
   const webhooksQuery = useQuery({ queryKey: ["settings", "webhooks"], queryFn: () => api.get<ApiWebhookEndpoint[]>("/admin/integrations/webhooks"), enabled: remoteEnabled });
-  const channels = remoteEnabled ? channelsQuery.data ?? [] : localChannels;
   const forms = remoteEnabled ? formsQuery.data ?? [] : localForms;
   const webhooks = remoteEnabled ? webhooksQuery.data ?? [] : localWebhooks;
   const loadFailed = channelsQuery.isError || formsQuery.isError || webhooksQuery.isError;
@@ -651,7 +745,7 @@ export function ChannelsPanel({ pipelines, currentPipelineId, routingLoading, re
 
   async function savedChannel(saved: ApiChannelConnection) {
     if (remoteEnabled) await channelsQuery.refetch();
-    else setLocalChannels((items) => items.some((item) => item.id === saved.id) ? items.map((item) => item.id === saved.id ? saved : item) : [saved, ...items]);
+    else saveDemo(saved);
     closeEditor();
   }
   async function refreshChannelAfterConflict(channelId: string) {
@@ -676,6 +770,7 @@ export function ChannelsPanel({ pipelines, currentPipelineId, routingLoading, re
       <SettingsHeading title="Общие каналы компании" action="Подключить канал" actionControls="channel-editor" actionExpanded={editor === "channel"} actionDisabled={routingDisabled} mobileFab onAction={(event) => toggleEditor("channel", event)} />
       <button type="button" className="mobile-fab settings-panel__mobile-add" aria-label="Добавить канал" aria-controls="channel-editor" aria-expanded={editor === "channel"} hidden={editor !== null || editingChannel !== null} disabled={routingDisabled} onClick={(event) => toggleEditor("channel", event)}><Plus size={26} aria-hidden="true" /></button>
       <div className="settings-quick-actions" aria-label="Добавить источник">
+        {openMax && <Button compact onClick={openMax}><Plug size={16} /> MAX в интеграциях</Button>}
         <Button compact disabled={routingDisabled} aria-controls="webhook-editor" aria-expanded={editor === "webhook"} onClick={(event) => toggleEditor("webhook", event)}><Webhook size={16} /> Webhook</Button>
         <Button compact disabled={routingDisabled} aria-controls="html-form-editor" aria-expanded={editor === "form"} onClick={(event) => toggleEditor("form", event)}><Code2 size={16} /> HTML-форма</Button>
       </div>
@@ -799,14 +894,11 @@ export function ChannelEditor({ channel, pipelines, defaultPipelineId, routingDi
       setSaving(false);
     }
   }
-  if (kind === "max") return <MaxEditor channel={channel} pipelines={pipelines} defaultPipelineId={defaultPipelineId}
-    users={assignees.users} setKind={(next) => { setKind(next); setCredentials(credentialsExample(next)); }}
-    onCancel={onCancel} onCreated={onCreated} onConflict={onConflict} />;
   return (
     <SettingsEditor id="channel-editor" title={editing ? `Изменение канала · ${channel?.name}` : "Подключение корпоративного канала"} icon={<Bot size={19} />} onCancel={onCancel}>
       <form onSubmit={(event) => void submit(event)}>
         <div className="settings-form-grid">
-          <label className="field"><span>Тип канала</span><select name="kind" value={kind} disabled={editing} onChange={(event) => { const next = event.target.value as ApiChannelKind; setKind(next); setCredentials(credentialsExample(next)); }}><option value="email">Email (IMAP/SMTP)</option><option value="telegram">Telegram-бот</option><option value="max">MAX-бот</option></select></label>
+          <label className="field"><span>Тип канала</span><select name="kind" value={kind} disabled={editing} onChange={(event) => { const next = event.target.value as ApiChannelKind; setKind(next); setCredentials(credentialsExample(next)); }}><option value="email">Email (IMAP/SMTP)</option><option value="telegram">Telegram-бот</option></select></label>
           <label className="field"><span>Название</span><input name="name" required maxLength={160} placeholder="Например, Общая почта" defaultValue={channel?.name ?? ""} /></label>
           {editing ? <label className="field"><span>Состояние</span><select name="status" value={connectionStatus} onChange={(event) => setConnectionStatus(event.target.value as ApiChannelConnection["status"])}><option value="active">Активен</option><option value="disabled">Выключен</option><option value="degraded">Требует настройки</option></select></label> : null}
           <label className="field"><span>Воронка</span><select name="pipeline_id" value={route.selectedPipeline?.id ?? ""} required disabled={routingDisabled || !pipelines.length} onChange={(event) => route.selectPipeline(event.target.value)}>{!pipelines.length ? <option value="">Воронки недоступны</option> : null}{pipelines.map((pipeline) => <option key={pipeline.id} value={pipeline.id}>{pipeline.name}</option>)}</select></label>
@@ -1590,7 +1682,7 @@ function errorMessage(reason: unknown, fallback: string): string {
   return fallback;
 }
 function credentialsExample(kind: ApiChannelKind): string {
-  const value = kind === "email" ? { smtp: { host: "smtp.example.com", port: 587, security: "starttls", username: "sales@example.com", password: "", from_address: "sales@example.com" }, imap: { host: "imap.example.com", port: 993, security: "ssl", username: "sales@example.com", password: "", mailbox: "INBOX" } } : kind === "telegram" ? { bot_token: "", webhook_secret: "" } : { access_token: "", webhook_secret: "" };
+  const value = kind === "email" ? { smtp: { host: "smtp.example.com", port: 587, security: "starttls", username: "sales@example.com", password: "", from_address: "sales@example.com" }, imap: { host: "imap.example.com", port: 993, security: "ssl", username: "sales@example.com", password: "", mailbox: "INBOX" } } : { bot_token: "", webhook_secret: "" };
   return JSON.stringify(value, null, 2);
 }
 function demoChannel(kind: ApiChannelKind, name: string, pipelineId: string, stageId: string, assigneeId: string | null): ApiChannelConnection { const now = new Date().toISOString(); return { id: crypto.randomUUID(), kind, name, status: "active", settings: {}, default_pipeline_id: pipelineId, default_stage_id: stageId, default_assignee_id: assigneeId, has_credentials: true, last_healthcheck_at: null, last_error: null, version: 1, created_at: now, updated_at: now }; }

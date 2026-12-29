@@ -15,7 +15,12 @@ test("MAX navigation leads from the workspace to the review inbox and support qu
 test("MAX channel selects the queue and limits local recognition to 30 minutes", async ({ page }) => {
   await page.goto("/settings");
   await page.getByRole("tab", { name: "Каналы" }).click();
-  await page.getByRole("button", { name: "Изменить канал MAX" }).click();
+  await expect(page.getByRole("button", { name: "Изменить канал MAX" })).toHaveCount(0);
+  await page.getByRole("button", { name: "MAX в интеграциях" }).click();
+  await expect(page.getByRole("tab", { name: "Интеграции" })).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("button", { name: "Настроить бота MAX · MAX" }).click();
+  await expect(page.getByLabel("Тип канала")).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy();
   const editor = page.getByRole("region", { name: "Настройки канала MAX" });
   await editor.getByRole("button", { name: "Маршруты и аудио" }).click();
   await expect(editor.getByLabel("Очередь поддержки")).toHaveValue("help");

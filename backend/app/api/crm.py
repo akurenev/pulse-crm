@@ -2063,6 +2063,7 @@ async def list_deals(
     db: AsyncSession = Depends(get_session),
     pipeline_id: uuid.UUID | None = None,
     stage_id: uuid.UUID | None = None,
+    without_contacts: bool = False,
     search: str | None = Query(default=None, max_length=200),
     cursor: str | None = None,
     limit: int = Query(default=50, ge=1, le=100),
@@ -2083,6 +2084,16 @@ async def list_deals(
         query = query.where(Deal.pipeline_id == pipeline_id)
     if stage_id:
         query = query.where(Deal.stage_id == stage_id)
+    if without_contacts:
+        # Hidden contacts are still linked. Filter before pagination and ACL redaction.
+        query = query.where(
+            ~sa.exists(
+                sa.select(DealContact.id).where(
+                    DealContact.workspace_id == context.workspace_id,
+                    DealContact.deal_id == Deal.id,
+                )
+            )
+        )
     if search and (term := search.strip()):
         dialect_name = db.get_bind().dialect.name
         literal_pattern = _literal_contains_pattern(term)

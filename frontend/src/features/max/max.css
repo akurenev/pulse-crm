@@ -234,3 +234,24 @@
 .mx-deal .mx-timeline { gap: 10px; padding-block: 13px; }
 .mx-deal .mx-composer { padding-block: 10px; }
 .mx-deal .mx-composer form { padding-block: 7px; gap: 3px; }
+
+.mx-integration .channel-row {
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  text-align: left;
+  border-block: 1px solid var(--border);
+}
+.mx-integration .channel-row:hover strong { color: var(--accent); }
+.mx-integration .channel-row small { font-size: 12px; }
+.mx-integration .channel-row > .status-pill { display: inline-flex; }
+.mx-integration .mx-settings { min-width: 0; margin: 0; }
+.mx-integration .mx-settings h3 { overflow-wrap: anywhere; }
+.mx-integration .mx-tabs { min-width: 0; }
+@media (max-width: 640px) {
+  .mx-integration .mx-settings { margin-inline: -17px; border-inline: 0; border-radius: 0; }
+  .mx-integration .mx-settings .mx-tabs { padding-inline: 0; }
+  .mx-integration .mx-tabs button { flex: 1; justify-content: center; padding-inline: 3px; white-space: normal; }
+  .mx-integration .channel-row { gap: 8px; grid-template-columns: minmax(0, 1fr) auto auto; }
+  .mx-integration .channel-row .channel-icon { display: none; }
+  .mx-integration .channel-row > .status-pill { max-width: 115px; white-space: normal; }
+  .settings-quick-actions { flex-wrap: wrap; }
+}

@@ -1,12 +1,12 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Bot, Check, ChevronRight, Headset, Plus, RefreshCw, X } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 
 import { Button } from "../../components/Button";
 import { users as demoUsers } from "../../data/demo";
 import { api, ApiError, remoteEnabled } from "../../lib/api";
-import type { ApiChannelConnection, ApiChannelKind, ApiUser } from "../../types/api";
+import type { ApiChannelConnection, ApiUser } from "../../types/api";
 import type { Pipeline } from "../../types/crm";
 import { change, priorities, roles, useAction, useQueues, type Priority, type Queue } from "./model";
 import "./max.css";
@@ -100,13 +100,15 @@ interface EditorProps {
   pipelines: Pipeline[];
   defaultPipelineId: string;
   users: ApiUser[];
-  setKind: (v: ApiChannelKind) => void;
+  routingDisabled?: boolean;
   onCancel: () => void;
   onCreated: (saved: ApiChannelConnection) => void | Promise<void>;
   onConflict?: (channelId: string) => void | Promise<void>;
 }
 
-export function MaxEditor({ channel, pipelines, defaultPipelineId, users, setKind, onCancel, onCreated, onConflict }: EditorProps) {
+export function MaxEditor({ channel, pipelines, defaultPipelineId, users, routingDisabled, onCancel, onCreated, onConflict }: EditorProps) {
+  const editor = useRef<HTMLElement>(null);
+  useEffect(() => { editor.current?.focus(); }, []);
   const cache = useQueryClient();
   const queues = useQueues(true);
   const [saved, setSaved] = useState(channel);
@@ -132,7 +134,8 @@ export function MaxEditor({ channel, pipelines, defaultPipelineId, users, setKin
   const stages = pipeline?.stages.filter((s) => !s.stageType || s.stageType === "open") ?? [];
   const stage = stages.find((s) => s.id === stageId) ?? stages[0];
   const members = remoteEnabled ? users : demoMembers;
-  const queue = queueId || queues.data?.items[0]?.id;
+  const queue = queueId ? queues.data?.items.find((item) => item.id === queueId)?.id : queues.data?.items[0]?.id;
+  const needsQueue = mode !== "sales" && (!queue || queues.isError);
   const hasCredentials = saved?.has_credentials || token.trim() || !remoteEnabled;
   const endpoint = saved ? channels + "/" + saved.id : channels;
 
@@ -150,7 +153,7 @@ export function MaxEditor({ channel, pipelines, defaultPipelineId, users, setKin
   function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (tab === "connection") { setTab("routing"); return; }
-    if (!pipeline || !stage || !hasCredentials || !name.trim() || (legacy && !migration)) return;
+    if (routingDisabled || needsQueue || !pipeline || !stage || !hasCredentials || !name.trim() || (legacy && !migration)) return;
     const settings = {
       ...saved?.settings, max_mode: mode, max_queue_id: mode === "sales" ? null : queue,
       max_asr_enabled: asr, max_asr_minutes: Number(minutes),
@@ -166,7 +169,7 @@ export function MaxEditor({ channel, pipelines, defaultPipelineId, users, setKin
         const updated: ApiChannelConnection = remoteEnabled ? (saved
           ? await api.patch(endpoint, { ...payload, expected_version: saved.version, ...(credentials && { credentials }) })
           : await api.post(channels, { ...payload, kind: "max", credentials }))
-          : { id: saved?.id ?? "demo-max", ...payload, kind: "max", has_credentials: true, last_healthcheck_at: null, last_error: null, version: (saved?.version ?? 0) + 1, created_at: "", updated_at: "" };
+          : { id: saved?.id ?? crypto.randomUUID(), ...payload, kind: "max", has_credentials: true, last_healthcheck_at: null, last_error: null, version: (saved?.version ?? 0) + 1, created_at: "", updated_at: "" };
         setSaved(updated);
         setToken("");
         setSecret("");
@@ -181,7 +184,7 @@ export function MaxEditor({ channel, pipelines, defaultPipelineId, users, setKin
     });
   }
 
-  return <section id="channel-editor" aria-label="Настройки канала MAX" className="settings-editor mx-settings">
+  return <section ref={editor} tabIndex={-1} id="max-editor" aria-label="Настройки канала MAX" className="settings-editor mx-settings">
     <header><span><Bot size={18} /></span><h3>{saved ? "Изменение канала · " + saved.name : "Новый канал · MAX"}</h3>
       <button className="icon-button" aria-label="Закрыть форму" onClick={onCancel}><X size={17} /></button>
     </header>
@@ -189,12 +192,7 @@ export function MaxEditor({ channel, pipelines, defaultPipelineId, users, setKin
       <button key={id} aria-pressed={tab === id} disabled={id === "diagnostics" && !saved} onClick={() => setTab(id)}>{title}</button>)}</div>
     {tab !== "diagnostics" ? <form onSubmit={submit}>
       {tab === "connection" ? <>
-        <div className="mx-grid">
-          <label className="field">Тип канала<select value="max" disabled={!!saved} onChange={(e) => setKind(e.target.value as ApiChannelKind)}>
-            <option value="email">Email (IMAP/SMTP)</option><option value="telegram">Telegram-бот</option><option value="max">MAX-бот</option>
-          </select></label>
-          <label className="field">Название в CRM<input required maxLength={160} value={name} onChange={(e) => setName(e.target.value)} /></label>
-        </div>
+        <label className="field">Название в CRM<input required maxLength={160} placeholder="Например, Продажи и поддержка" value={name} onChange={(e) => setName(e.target.value)} /></label>
         <h3>Реквизиты</h3>
         {remoteEnabled ? <>
           <div className="mx-grid">
@@ -212,11 +210,13 @@ export function MaxEditor({ channel, pipelines, defaultPipelineId, users, setKin
           <label className="field">Воронка продаж<select value={pipeline?.id} onChange={(e) => { setPipeline(e.target.value); setStage(""); }} required>
             {pipelines.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
           <label className="field">Начальный этап<select value={stage?.id} onChange={(e) => setStage(e.target.value)} required>{stages.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
-          {mode !== "sales" && <label className="field">Очередь поддержки<select value={queue ?? ""} required onChange={(e) => setQueue(e.target.value)}>{queues.data?.items.map((q) => <option key={q.id} value={q.id}>{q.name}</option>)}</select></label>}
+          {mode !== "sales" && <label className="field">Очередь поддержки<select value={queue ?? ""} required onChange={(e) => setQueue(e.target.value)}>{!queue && <option value="" disabled>Выберите очередь</option>}{queues.data?.items.map((q) => <option key={q.id} value={q.id}>{q.name}</option>)}</select></label>}
           <label className="field">Ответственный за разбор<select value={assignee} onChange={(e) => setAssignee(e.target.value)}><option value="">Не назначен</option>
             {members.map((u) => <option key={u.id} value={u.id}>{u.full_name}</option>)}</select></label>
         </div>
-        {mode !== "sales" && !queue && !queues.isLoading && <p className="mx-alert">Сначала добавьте очередь в разделе «Очереди поддержки».</p>}
+        {needsQueue && !queues.isLoading && (queues.isError
+          ? <p role="alert">Не удалось загрузить очереди. <button type="button" className="mx-link" onClick={() => void queues.refetch()}>Повторить</button></p>
+          : <p className="mx-alert">{queues.data?.items.length ? "Выберите доступную очередь." : "Сначала добавьте очередь в разделе «Очереди поддержки»."}</p>)}
         <label className="mx-row"><input type="checkbox" checked={asr} onChange={(e) => setAsr(e.target.checked)} /><strong>Распознавание входящего аудио</strong></label>
         <small>tinyasr обрабатывает речь на сервере CRM. Язык — русский. Размер файла до 20 МБ.</small>
         {asr && <label className="field">Максимальная длительность, мин<input type="number" required min={1} max={30} value={minutes} onChange={(e) => setMinutes(e.target.value)} /></label>}
@@ -227,7 +227,7 @@ export function MaxEditor({ channel, pipelines, defaultPipelineId, users, setKin
       </>}
       <div className="dialog-actions">
         <Button type="button" onClick={onCancel}>Отмена</Button>
-        <Button type="submit" variant="primary" disabled={action.busy || (tab === "routing" && (!name.trim() || !hasCredentials || !stage || (legacy && !migration) || (mode !== "sales" && !queue)))}>{tab === "connection" ? "Продолжить" : "Сохранить канал"}</Button>
+        <Button type="submit" variant="primary" disabled={action.busy || (tab === "routing" && (routingDisabled || !name.trim() || !hasCredentials || !stage || (legacy && !migration) || needsQueue))}>{tab === "connection" ? "Продолжить" : "Сохранить канал"}</Button>
       </div>
     </form> : <div className="mx-stack">
       <h3>Диагностика · {saved?.status === "active" ? "Канал активен" : "Канал неактивен"}</h3>

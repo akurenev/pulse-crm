@@ -4,7 +4,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ApiChannelConnection, ApiNotificationRule, ApiNotificationTemplate, ApiUser } from "../types/api";
-import { ChannelEditor, NotificationEditor, UserEditor } from "./SettingsPage";
+import { MemoryRouter } from "react-router-dom";
+import { ChannelEditor, MaxIntegration, NotificationEditor, UserEditor } from "./SettingsPage";
 
 const { getMock, patchMock, postMock } = vi.hoisted(() => ({
   getMock: vi.fn(),
@@ -46,6 +47,55 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("Settings remote editors", () => {
+  it("connects MAX from Integrations without exposing stored credentials or enabling the bot", async () => {
+    const user = userEvent.setup();
+    const path = "/admin/integrations/channels";
+    const other = { id: "telegram", kind: "telegram", name: "Другой канал" };
+    let channels: unknown[] = [other];
+    getMock.mockImplementation(async (url: string) => {
+      if (url === path) return channels;
+      if (url === "/users") return users;
+      if (url === "/admin/support/queues") return { items: [{ id: "queue", name: "Помощь" }] };
+      throw new Error("Unexpected endpoint");
+    });
+    postMock.mockImplementationOnce(async (_url: string, payload: ApiChannelConnection) => {
+      const saved = { id: "max-test", kind: "max", name: payload.name, settings: payload.settings,
+        status: payload.status, version: 1, has_credentials: true };
+      channels = [other, saved];
+      return saved;
+    });
+    renderEditor(<MemoryRouter><MaxIntegration pipelines={pipelines} currentPipelineId="pipeline-1" routingLoading={false} /></MemoryRouter>);
+    await user.click(await screen.findByRole("button", { name: "Подключить бота MAX" }));
+    expect(screen.queryByText("Другой канал")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Тип канала")).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText("Название в CRM"), "Тестовый бот");
+    const token = screen.getByLabelText("Токен бота");
+    expect(token).toHaveAttribute("type", "password");
+    await user.type(token, "demo-only");
+    await user.click(screen.getByRole("button", { name: "Продолжить" }));
+    await screen.findByRole("option", { name: "Помощь" });
+    expect(screen.getByLabelText("Активный канал")).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Сохранить канал" }));
+    const done = await screen.findByRole("button", { name: "Готово" });
+    expect(postMock).toHaveBeenCalledWith(path, expect.objectContaining({
+      kind: "max", name: "Тестовый бот", status: "disabled", credentials: { access_token: "demo-only" },
+      settings: { max_mode: "mixed", max_queue_id: "queue", max_asr_enabled: true, max_asr_minutes: 10 },
+    }));
+    await user.click(done);
+    await user.click(await screen.findByRole("button", { name: "Настроить бота MAX · Тестовый бот" }));
+    expect(screen.getByLabelText("Токен бота")).toHaveValue("");
+    expect(screen.getByLabelText("Секрет вебхука")).toHaveValue("");
+  });
+
+  it("does not offer to duplicate a bot when loading MAX connections fails", async () => {
+    getMock.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce([]);
+    renderEditor(<MaxIntegration pipelines={pipelines} currentPipelineId="pipeline-1" routingLoading={false} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Не удалось загрузить подключения MAX");
+    expect(screen.queryByRole("button", { name: "Подключить бота MAX" })).not.toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Повторить" }));
+    expect(await screen.findByRole("button", { name: "Подключить бота MAX" })).toBeEnabled();
+  });
+
   it("patches a channel with expected_version and leaves credentials untouched when blank", async () => {
     const user = userEvent.setup();
     const onSaved = vi.fn();

@@ -27,7 +27,18 @@ from app.integrations.topic_models import ConversationTopic as Topic
 from app.integrations.topic_models import SupportTicket
 from app.integrations.topics import check_support_sla, on_sent
 from app.main import app
-from app.models import Membership, Pipeline, Role, Stage, User, Workspace, utcnow
+from app.models import (
+    Contact,
+    Deal,
+    DealContact,
+    Membership,
+    Pipeline,
+    Role,
+    Stage,
+    User,
+    Workspace,
+    utcnow,
+)
 from app.security import AuthContext, get_auth_context
 
 API = "/api/v1"
@@ -119,6 +130,56 @@ async def create(client: httpx.AsyncClient, inbox: dict[str, Any]) -> str:
     )
     assert response.status_code == 200, response.text
     return str(response.json()["ticket_id"])
+
+
+async def test_link_review_to_deal_without_contacts(
+    client: httpx.AsyncClient,
+    inbox: dict[str, Any],
+    db: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws, agent, channel = inbox["ws"], inbox["duty"], inbox["channel"]
+    workspace = await db.get(Workspace, ws)
+    topic = await db.get(Topic, UUID(inbox["topic"]))
+    assert workspace and topic
+    topic.assignee_id = agent.id
+    contact = Contact(workspace_id=ws, first_name="Тест", assignee_id=agent.id)
+    hidden = Contact(workspace_id=ws, first_name="Другой", assignee_id=channel.default_assignee_id)
+    route = dict(
+        workspace_id=ws,
+        pipeline_id=channel.default_pipeline_id,
+        stage_id=channel.default_stage_id,
+        assignee_id=agent.id,
+    )
+    free = Deal(title="Заказ 1", **route)
+    occupied = Deal(title="Заказ 2", **route)
+    db.add_all([contact, hidden, free, occupied])
+    await db.flush()
+    db.add(DealContact(workspace_id=ws, deal_id=occupied.id, contact_id=hidden.id))
+    await db.commit()
+    employee = AuthContext(
+        user=agent,
+        membership=inbox["membership"],
+        workspace=workspace,
+        session=None,
+        via_cookie=False,
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_auth_context, lambda: employee)
+    rows = (await client.get(API + "/deals")).json()["items"]
+    assert len(rows) == 2 and all(row["contact_ids"] == [] for row in rows)
+    url = API + "/deals?without_contacts=true&search=Заказ&limit=1"
+    result = (await client.get(url)).json()
+    assert [row["id"] for row in result["items"]] == [str(free.id)]
+    assert result["next_cursor"] is None
+    path = f"{API}/topics/{topic.id}/resolve"
+    fields = {"expected_version": topic.version, "contact_id": str(contact.id)}
+    invalid = await client.post(path, json={**fields, "deal_id": str(occupied.id)})
+    assert invalid.status_code == 409
+    linked = await client.post(path, json={**fields, "deal_id": str(free.id)})
+    assert linked.status_code == 200, linked.text
+    assert linked.json()["deal_id"] == str(free.id)
+    assert (await client.get(url)).json()["items"] == []
+    assert (await client.get(f"{API}/deals/{free.id}")).json()["contact_ids"] == [str(contact.id)]
 
 
 async def test_sale_split_and_retry(

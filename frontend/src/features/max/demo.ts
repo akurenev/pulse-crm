@@ -118,7 +118,13 @@ export function requestDemo(path: string, body?: object) {
     return queues.at(-1);
   }
   if (resource === "contacts" && !id) return page(contacts.filter((x) => matches(x.name)).map((x) => ({ id: x.id, first_name: x.name, last_name: "" })));
-  if (resource === "deals" || action === "deals") return page(initialDeals.filter((x) => matches(x.title) && (!id || x.contactName === contacts.find((c) => c.id === id)?.name || (id === "c-3" && x.id === "deal-sloy"))).map((x) => ({ ...x, stage_id: x.stageId })));
+  if (resource === "deals" || action === "deals") {
+    const rows = initialDeals.filter((x) => matches(x.title)).map((x) => {
+      const contact = contacts.find((c) => c.name === x.contactName || (c.id === "c-3" && x.id === "deal-sloy"));
+      return { ...x, stage_id: x.stageId, contact_ids: contact ? [contact.id] : [] };
+    });
+    return page(rows.filter((row) => !id || row.contact_ids.includes(id)));
+  }
   if (resource === "max") {
     const file = Object.values(records).flat().flatMap((x) => x.media).find((x) => x.id === action)!;
     if (url.endsWith("/retry")) file.asr_status = "pending";

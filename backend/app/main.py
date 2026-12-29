@@ -89,7 +89,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         timeout=httpx.Timeout(15.0),
         follow_redirects=False,
     )
-    channel_factory = ChannelAdapterFactory(cipher, http_client=http_client)
+    # Channel requests use a separate pool with host-scoped trust for the MAX API.
+    channel_factory = ChannelAdapterFactory(cipher)
 
     async def notification_adapter_factory(workspace_id: uuid.UUID, channel: str) -> ChannelAdapter:
         try:

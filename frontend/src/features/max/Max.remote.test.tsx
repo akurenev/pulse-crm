@@ -140,7 +140,7 @@ describe("MAX transport and authorization", () => {
     api.get.mockResolvedValue({ items: [{ id: "help", name: "Помощь" }] });
     api.patch.mockResolvedValue({ ...channel, version: 8 });
     api.post.mockResolvedValue({ healthy: true, foreign_subscription: true, subscribed: false, tinyasr_available: false });
-    renderInApp(<MaxEditor channel={channel} pipelines={[pipeline]} users={[]} defaultPipelineId={pipeline.id} setKind={vi.fn()} onCancel={vi.fn()} onCreated={vi.fn()} />);
+    renderInApp(<MaxEditor channel={channel} pipelines={[pipeline]} users={[]} defaultPipelineId={pipeline.id} onCancel={vi.fn()} onCreated={vi.fn()} />);
     await user.click(screen.getByRole("button", { name: "Продолжить" }));
     await screen.findByRole("option", { name: "Помощь" });
     await user.click(screen.getByRole("button", { name: "Сохранить канал" }));

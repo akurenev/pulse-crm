@@ -46,7 +46,11 @@ from app.integrations.notifications import EMPLOYEE_RULE_CHANNELS
 from app.integrations.s3 import AttachmentStorage
 from app.integrations.secrets import SecretCipher
 from app.integrations.topic_models import SupportQueue
-from app.integrations.transports import ChannelTransportError
+from app.integrations.transports import (
+    ChannelTransportError,
+    MaxAuthorizationError,
+    MaxCertificateError,
+)
 from app.models import BackgroundJob, Membership, Pipeline, Source, Stage, User
 from app.security import CurrentAdmin
 from app.services.events import record_audit_event, record_domain_event
@@ -864,8 +868,12 @@ async def _inspect_max(
         result.healthy = True
         if not result.subscribed:
             result.detail = "Подписка на события MAX отсутствует или неполна"
+    except MaxCertificateError:
+        result.detail = "Сервер CRM не смог проверить сертификат API MAX. Проверьте цепочку TLS."
+    except MaxAuthorizationError:
+        result.detail = "MAX отклонил авторизацию. Проверьте токен и права бота."
     except ChannelTransportError:
-        result.detail = "Не удалось проверить MAX. Проверьте токен и доступность API."
+        result.detail = "Не удалось проверить MAX. Проверьте доступность API и повторите попытку."
     updated = await db.scalar(
         sa.update(ChannelConnection)
         .where(

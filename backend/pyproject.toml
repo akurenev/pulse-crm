@@ -8,9 +8,11 @@ version = "0.1.0"
 description = "Pulse CRM FastAPI backend"
 requires-python = ">=3.13"
 dependencies = [
+  "aiosqlite>=0.21,<1",
   "alembic>=1.16,<2",
   "argon2-cffi>=23.1,<26",
   "boto3>=1.40,<2",
+  "certifi>=2024.7.4",
   "cryptography>=47,<51",
   "email-validator>=2.2,<3",
   "fastapi>=0.116,<1",
@@ -28,7 +30,6 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-  "aiosqlite>=0.21,<1",
   "mypy>=1.17,<2",
   "pytest>=8.4,<9",
   "pytest-asyncio>=1.1,<2",
@@ -38,6 +39,9 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["app*"]
+
+[tool.setuptools.package-data]
+"app.integrations" = ["russian_trusted_root_ca.crt"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

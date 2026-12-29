@@ -1,6 +1,6 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { Link2, Plus, ShieldCheck, TicketPlus, X } from "lucide-react";
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 
 import { Button } from "../../components/Button";
 import { useCrm } from "../../state/crm-store";
@@ -24,16 +24,30 @@ export function Modal({ title, subtitle, children, close, busy }: { title: strin
 
 export function DealPicker({ contact, selected, onChange }: { contact?: string | null; selected: string; onChange: (id: string) => void }) {
   const [query, setQuery] = useState("");
+  const [unlinked, setUnlinked] = useState(false);
   const search = useSearchValue(query);
   const { pipelines } = useCrm();
-  const list = usePages<ApiDeal>(queryPath(contact ? "/contacts/" + contact + "/deals" : "/deals", { search: !contact ? search : "", limit: "100" }));
+  const byContact = contact && !unlinked;
+  const list = usePages<ApiDeal>(queryPath(byContact ? "/contacts/" + contact + "/deals" : "/deals", {
+    search: byContact ? "" : search, without_contacts: contact && unlinked ? "true" : "", limit: "100",
+  }));
   const deals = list.items.filter((d) => {
+    if (contact && unlinked && d.contact_ids.length !== 0) return false;
     const stage = pipelines.flatMap((p) => p.stages).find((s) => s.id === d.stage_id);
-    return (!stage?.stageType || stage.stageType === "open") && (!contact || d.title.toLowerCase().includes(search.toLowerCase()));
+    return (!stage?.stageType || stage.stageType === "open") && (!byContact || d.title.toLowerCase().includes(search.toLowerCase()));
   });
+  const selectionMissing = selected && !deals.some((deal) => deal.id === selected);
+  useEffect(() => {
+    if (selectionMissing) onChange("");
+  }, [selectionMissing, onChange]);
   return <div className="mx-stack">
-    <label className="field"><span>{contact ? "Открытые сделки контакта" : "Доступные сделки"}</span>
-      <input type="search" value={query} onChange={(e) => { setQuery(e.target.value); onChange(""); }} placeholder="Название сделки" /></label>
+    {contact && <div className="mx-tabs">
+      <button type="button" aria-pressed={!unlinked} onClick={() => setUnlinked(false)}>Сделки контакта</button>
+      <button type="button" aria-pressed={unlinked} onClick={() => setUnlinked(true)}>Без контактов</button>
+    </div>}
+    <label className="field"><span>{byContact ? "Открытые сделки контакта" : contact ? "Открытые сделки без контактов" : "Доступные сделки"}</span>
+      <input type="search" maxLength={200} value={query} onChange={(e) => { setQuery(e.target.value); onChange(""); }} placeholder="Название сделки" /></label>
+    {contact && unlinked && <small>При привязке CRM добавит этот контакт в выбранную сделку.</small>}
     <div className="mx-options">
       {list.isError ? <p role="alert">{errorText(list.error)}</p> : deals.map((d) => {
         const pipeline = pipelines.find((p) => p.stages.some((s) => s.id === d.stage_id));
@@ -117,7 +131,7 @@ export function Routing({ topic, mode: initial, close, done }: { topic: Topic; m
     <form className="mx-stack" onSubmit={submit}>
       {!topic.contact_id && !split && <ContactPicker selected={contact} onChange={(v) => { setContact(v); setDeal(""); }} />}
       {mode === "deal" && <>
-        <DealPicker contact={contact} selected={deal} onChange={setDeal} />
+        <DealPicker key={contact} contact={contact} selected={deal} onChange={setDeal} />
         <button className="mx-row mx-link" type="button" onClick={() => setMode("create")}><Plus size={15} /> Создать другую сделку</button>
       </>}
       {mode === "create" && <label className="field">Название сделки<input required maxLength={200} name="new_deal_title" /></label>}
