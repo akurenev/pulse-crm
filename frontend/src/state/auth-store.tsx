@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { useQueryClient } from "@tanstack/react-query";
 
 import { api, ApiError, remoteEnabled } from "../lib/api";
+import { disableAndroidPush, isAndroidClient } from "../lib/android-push";
 import { cleanupWebPushBeforeLogout } from "../lib/web-push";
 import type { AuthResponse } from "../types/api";
 
@@ -46,6 +47,14 @@ function sessionIdentity(session: AuthResponse): string {
 }
 
 async function cleanupPushBeforeSessionChange(): Promise<void> {
+  if (isAndroidClient()) {
+    // Always allow logout even when the registration server is unreachable.
+    await Promise.race([
+      disableAndroidPush().catch(() => undefined),
+      new Promise((resolve) => window.setTimeout(resolve, 4000)),
+    ]);
+    return;
+  }
   try {
     await cleanupWebPushBeforeLogout();
   } catch (error) {
@@ -64,6 +73,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const sessionRefreshGeneration = useRef(0);
 
   const expireSession = useCallback((broadcast = true) => {
+    if (isAndroidClient() && activeIdentity.current) void disableAndroidPush("", true).catch(() => undefined);
     sessionRefreshGeneration.current += 1;
     queryClient.clear();
     api.setCsrf("");

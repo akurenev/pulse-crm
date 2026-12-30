@@ -12,6 +12,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db import SessionLocal, engine
+from app.integrations.android_subscriptions import register_android_device
 from app.integrations.channels.base import (
     AdapterHealth,
     AttachmentReference,
@@ -52,6 +53,7 @@ from app.integrations.models import (
 from app.integrations.runtime import (
     JOB_INBOUND_PROCESS,
     JOB_MESSAGE_SEND,
+    JOB_NOTIFICATION_DELIVER,
     JOB_NOTIFICATION_EXPAND,
     JOB_RUNTIME_CLEANUP,
     JOB_RUNTIME_RECOVER,
@@ -68,6 +70,7 @@ from app.integrations.web_push import (
     PERSONAL_MAIL_PUSH_SUBJECT,
     TEST_PUSH_BODY,
     TEST_PUSH_SUBJECT,
+    push_url,
     register_subscription,
 )
 from app.mail.models import MailAccount, MailFolder, MailMessage
@@ -82,6 +85,7 @@ from app.models import (
     OutboxEvent,
     RealtimeEvent,
     Role,
+    Session,
     Source,
     Task,
     TaskStatus,
@@ -1494,6 +1498,158 @@ async def test_runtime_atomically_mirrors_employee_in_app_delivery_to_web_push(
     )
 
 
+@pytest.mark.parametrize(
+    ("channel", "scenario"),
+    [
+        ("push", "subscribed"),
+        ("push", "reassigned"),
+        ("push", "unsubscribed"),
+        ("in_app_only", "subscribed"),
+        ("in_app", "subscribed"),
+    ],
+)
+async def test_deal_rule_channels_at_scheduled_delivery(
+    db: AsyncSession, integration_domain: dict[str, Any], channel: str, scenario: str
+) -> None:
+    workspace = integration_domain["workspace"]
+    user = integration_domain["user"]
+    deal = integration_domain["deal"]
+    await db.execute(sa.update(Membership).values(role=Role.employee))
+    template = NotificationTemplate(
+        workspace_id=workspace.id,
+        name="Deal notice",
+        channel=channel,
+        subject_template="{event_title}",
+        body_template="{event_summary}",
+    )
+    db.add(template)
+    await db.flush()
+    rule = NotificationRule(
+        workspace_id=workspace.id,
+        template_id=template.id,
+        name="Deal rule",
+        event_type="deal.created",
+        audience=NotificationAudience.employee,
+        channel=channel,
+        recipients=[{"address": str(user.id), "recipient_id": str(user.id)}],
+        pipeline_id=deal.pipeline_id,
+        stage_id=deal.stage_id,
+        delay_seconds=60,
+        is_enabled=True,
+    )
+    matches = {"pipeline_id": str(deal.pipeline_id), "stage_id": str(deal.stage_id)}
+    events = [
+        OutboxEvent(
+            workspace_id=workspace.id,
+            event_type=rule.event_type,
+            aggregate_type="deal",
+            aggregate_id=deal.id,
+            payload=payload,
+            available_at=FIXED_NOW,
+        )
+        for payload in (
+            {**matches, "pipeline_id": str(uuid.uuid4())},
+            {**matches, "stage_id": str(uuid.uuid4())},
+            matches,
+        )
+    ]
+    db.add_all([rule, *events])
+    await db.commit()
+    now = FIXED_NOW
+    sent: list[str] = []
+
+    async def send(item: NotificationDelivery) -> SendResult:
+        assert item.target_entity_type == "deal"
+        assert item.recipient_id == user.id
+        assert push_url(item) == f"/deals?deal={deal.id}"
+        assert (item.subject, item.body) == ("Новая сделка", "Создана новая сделка.")
+        sent.append(item.channel)
+        return SendResult(provider_message_id=item.channel, sent_at=now)
+
+    handlers = RuntimeHandlers(
+        session_factory=SessionLocal,
+        now=lambda: now,
+        web_push_sender=send,
+        android_push_sender=send,
+    )
+    for event in [*events, events[-1]]:
+        await handlers.expand_notification(
+            claimed_job(
+                JOB_NOTIFICATION_EXPAND,
+                {"outbox_event_id": str(event.id)},
+                workspace_id=workspace.id,
+            )
+        )
+    delivery = (await db.scalars(sa.select(NotificationDelivery))).one()
+    assert delivery.channel == channel
+    assert delivery.scheduled_at.replace(tzinfo=UTC) == FIXED_NOW + timedelta(minutes=1)
+    assert str(events[-1].id) in delivery.dedupe_key
+
+    # A device registered after expansion but before the due time should be included.
+    if scenario != "unsubscribed":
+        cipher = SecretCipher(key=b"t" * 32, key_id="test")
+        login = Session(
+            workspace_id=workspace.id,
+            user_id=user.id,
+            token_hash=hashlib.sha256(b"test login").hexdigest(),
+            csrf_token_hash=hashlib.sha256(b"test csrf").hexdigest(),
+            expires_at=max(FIXED_NOW, datetime.now(UTC)) + timedelta(days=1),
+        )
+        db.add(login)
+        await db.flush()
+        await register_android_device(
+            db, login, cipher, token="demo-device", binding="b" * 32, limit=2
+        )
+        await register_subscription(
+            db,
+            cipher=cipher,
+            workspace_id=workspace.id,
+            user_id=user.id,
+            endpoint="https://push.example.com/test",
+            expiration_time=None,
+            p256dh="test",
+            auth="test",
+            now=FIXED_NOW,
+        )
+    if scenario == "reassigned":
+        deal.assignee_id = None
+    await db.commit()
+    now += timedelta(minutes=1)
+
+    async def deliver(item: NotificationDelivery) -> None:
+        job = claimed_job(
+            JOB_NOTIFICATION_DELIVER,
+            {"notification_delivery_id": str(item.id)},
+            workspace_id=workspace.id,
+        )
+        await handlers.deliver_notification(job)
+        await handlers.deliver_notification(job)
+
+    await deliver(delivery)
+    await db.refresh(delivery)
+    assert delivery.status == (
+        DeliveryStatus.delivered if scenario == "subscribed" else DeliveryStatus.failed
+    )
+    if scenario == "unsubscribed":
+        assert delivery.last_error == "no active push subscriptions"
+    if scenario == "reassigned":
+        assert "inaccessible target" in (delivery.last_error or "")
+    events_count = await db.scalar(
+        sa.select(sa.func.count())
+        .select_from(RealtimeEvent)
+        .where(RealtimeEvent.event_type == "notification.delivered")
+    )
+    assert events_count == (0 if channel == "push" else 1)
+    children = await db.scalars(
+        sa.select(NotificationDelivery).where(NotificationDelivery.id != delivery.id)
+    )
+    for child in children:
+        assert child.rule_id == rule.id and child.template_id == template.id
+        await deliver(child)
+    pushes = scenario == "subscribed" and channel != "in_app_only"
+    assert sorted(sent) == (["android_push", "web_push"] if pushes else [])
+
+
 @pytest.mark.asyncio
 async def test_runtime_routes_web_push_delivery_through_dedicated_sender(
     db: AsyncSession,
@@ -1851,3 +2007,126 @@ async def test_restricted_employee_rechecks_ownership_after_delivery_has_started
     assert delivery.status is DeliveryStatus.failed
     assert delivery.last_error is not None
     assert "suppressed" in delivery.last_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "assigned",
+        "missing",
+        "foreign",
+        "unassigned",
+        "inactive",
+        "nonmember",
+        "deleted",
+        "mixed",
+        "reassigned",
+        "reassigned_before_push",
+    ],
+)
+async def test_inbound_rule_resolves_current_deal_assignee(
+    db: AsyncSession, integration_domain: dict[str, Any], scenario: str
+) -> None:
+    workspace, user, deal = (integration_domain[k] for k in ("workspace", "user", "deal"))
+    template = NotificationTemplate(
+        workspace_id=workspace.id,
+        name="Incoming",
+        channel="in_app",
+        body_template="Новое сообщение {deal_id}",
+    )
+    db.add(template)
+    await db.flush()
+    rule = NotificationRule(
+        workspace_id=workspace.id,
+        template_id=template.id,
+        name="Incoming to current assignee",
+        event_type="message.inbound.received",
+        audience=NotificationAudience.employee,
+        channel="in_app",
+        recipients=[{"kind": "deal_assignee"}],
+        is_enabled=True,
+    )
+    event = OutboxEvent(
+        workspace_id=workspace.id,
+        event_type=rule.event_type,
+        aggregate_type="message",
+        aggregate_id=uuid.uuid4(),
+        payload={"deal_id": str(deal.id), "assignee_id": str(uuid.uuid4())},
+        available_at=FIXED_NOW,
+    )
+    if scenario == "missing":
+        event.payload = {}
+    elif scenario == "foreign":
+        foreign = Workspace(name="Other", slug="other")
+        db.add(foreign)
+        await db.flush()
+        deal.workspace_id = foreign.id
+    elif scenario == "unassigned":
+        deal.assignee_id = None
+    elif scenario == "inactive":
+        user.is_active = False
+    elif scenario == "nonmember":
+        await db.execute(sa.delete(Membership).where(Membership.user_id == user.id))
+    elif scenario == "deleted":
+        deal.deleted_at = FIXED_NOW
+    elif scenario == "mixed":
+        rule.recipients = [{"kind": "deal_assignee", "address": str(user.id),
+                            "recipient_id": str(user.id)}]
+    db.add_all([rule, event])
+    await db.commit()
+    handlers = RuntimeHandlers(now=lambda: FIXED_NOW)
+    job = claimed_job(
+        JOB_NOTIFICATION_EXPAND, {"outbox_event_id": str(event.id)}, workspace_id=workspace.id
+    )
+    await handlers.expand_notification(job)
+    await handlers.expand_notification(job)
+    items = list(await db.scalars(sa.select(NotificationDelivery)))
+    if scenario not in {"assigned", "reassigned", "reassigned_before_push"}:
+        assert not items
+        return
+    (delivery,) = items
+    assert delivery.recipient_id == user.id and delivery.recipient_address == str(user.id)
+    assert delivery.target_entity_id == deal.id
+    assert delivery.body == f"Новое сообщение {deal.id}"
+    # A rule edit must not relax the recipient policy on materialized events.
+    rule.recipients = [{"recipient_id": str(user.id), "address": str(user.id)}]
+    if scenario == "reassigned":
+        deal.assignee_id = None
+    if scenario == "reassigned_before_push":
+        await register_subscription(
+            db,
+            cipher=SecretCipher(b"t" * 32),
+            workspace_id=workspace.id,
+            user_id=user.id,
+            endpoint="https://push.example.com/test",
+            expiration_time=None,
+            p256dh="test",
+            auth="test",
+        )
+    await db.commit()
+
+    async def deliver(item: NotificationDelivery) -> None:
+        await handlers.deliver_notification(
+            claimed_job(
+                JOB_NOTIFICATION_DELIVER,
+                {"notification_delivery_id": str(item.id)},
+                workspace_id=workspace.id,
+            )
+        )
+        await db.refresh(item)
+
+    await deliver(delivery)
+    assert delivery.status == (
+        DeliveryStatus.failed if scenario == "reassigned" else DeliveryStatus.delivered
+    )
+    if scenario == "reassigned_before_push":
+        mirror = await db.scalar(
+            sa.select(NotificationDelivery).where(NotificationDelivery.channel == "web_push")
+        )
+        assert mirror
+        deal.assignee_id = None
+        await db.commit()
+        await deliver(mirror)
+        assert mirror.status == DeliveryStatus.failed
+        assert "inaccessible target" in (mirror.last_error or "")

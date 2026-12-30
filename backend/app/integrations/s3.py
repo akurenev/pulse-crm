@@ -158,9 +158,33 @@ class AttachmentStorage:
         now: datetime | None = None,
     ) -> StoredObject:
         validated = validate_attachment(filename, content_type, content)
+        return await self.store_validated(
+            workspace_id=workspace_id, validated=validated, content=content, now=now
+        )
+
+    async def store_validated(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        validated: ValidatedAttachment,
+        content: bytes,
+        now: datetime | None = None,
+        media_id: uuid.UUID | None = None,
+    ) -> StoredObject:
+        """Store media after a channel-specific validator has checked its binary format."""
+
+        if (
+            not 0 < len(content) <= MAX_ATTACHMENT_BYTES
+            or len(content) != validated.size_bytes
+            or sanitize_filename(validated.filename) != validated.filename
+            or not hmac.compare_digest(hashlib.sha256(content).hexdigest(), validated.sha256)
+        ):
+            raise AttachmentValidationError("validated media has changed")
         timestamp = (now or datetime.now(UTC)).astimezone(UTC)
         object_key = (
-            f"attachments/{workspace_id}/{timestamp:%Y/%m}/{uuid.uuid4()}/{validated.filename}"
+            self.media_key(workspace_id, media_id, timestamp)
+            if media_id
+            else f"attachments/{workspace_id}/{timestamp:%Y/%m}/{uuid.uuid4()}/{validated.filename}"
         )
         await asyncio.to_thread(
             self._client.put_object,
@@ -173,6 +197,11 @@ class AttachmentStorage:
             # The bucket is private; no ACL is provided intentionally.
         )
         return StoredObject(object_key=object_key, attachment=validated)
+
+    @staticmethod
+    def media_key(workspace_id: uuid.UUID, media_id: uuid.UUID, timestamp: datetime) -> str:
+        """A deterministic key recorded before transfer makes interrupted uploads recoverable."""
+        return f"attachments/{workspace_id}/{timestamp:%Y/%m}/{media_id}/original"
 
     async def delete(self, *, workspace_id: uuid.UUID, object_key: str) -> None:
         self._ensure_workspace_key(workspace_id, object_key)
@@ -194,14 +223,32 @@ class AttachmentStorage:
     ) -> bytes:
         """Read and revalidate one workspace-owned private attachment."""
 
+        content = await self.read_verified(
+            workspace_id=workspace_id,
+            object_key=object_key,
+            expected_size_bytes=expected_size_bytes,
+            expected_sha256=expected_sha256,
+        )
+        validate_attachment(filename, content_type, content)
+        return content
+
+    async def read_verified(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        object_key: str,
+        expected_size_bytes: int,
+        expected_sha256: str,
+    ) -> bytes:
+        """Read an immutable object with a workspace-bound key, size and digest."""
+
         self._ensure_workspace_key(workspace_id, object_key)
         try:
             content = await asyncio.to_thread(self._read_object, object_key)
         except Exception:
             raise AttachmentValidationError("stored attachment could not be read") from None
-        validated = validate_attachment(filename, content_type, content)
-        if validated.size_bytes != expected_size_bytes or not hmac.compare_digest(
-            validated.sha256, expected_sha256
+        if len(content) != expected_size_bytes or not hmac.compare_digest(
+            hashlib.sha256(content).hexdigest(), expected_sha256
         ):
             raise AttachmentValidationError("stored attachment metadata does not match")
         return content

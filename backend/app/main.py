@@ -25,8 +25,10 @@ from app.integrations.amocrm_live import (
     make_amo_import_handler,
     make_amo_import_report_handler,
 )
+from app.integrations.android_push import load_android_push
 from app.integrations.channels.base import ChannelAdapter
 from app.integrations.dadata_bulk import DADATA_JOB_TYPE, make_dadata_handler
+from app.integrations.max_media_worker import max_media_registry
 from app.integrations.mcp_oauth import router as mcp_oauth_router
 from app.integrations.mcp_server import create_mcp_manager
 from app.integrations.models import ChannelConnection, ChannelKind, ConnectionStatus
@@ -87,7 +89,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         timeout=httpx.Timeout(15.0),
         follow_redirects=False,
     )
-    channel_factory = ChannelAdapterFactory(cipher, http_client=http_client)
+    # Channel requests use a separate pool with host-scoped trust for the MAX API.
+    channel_factory = ChannelAdapterFactory(cipher)
 
     async def notification_adapter_factory(workspace_id: uuid.UUID, channel: str) -> ChannelAdapter:
         try:
@@ -131,7 +134,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     mail_transport = MailTransport()
     app.state.mail_transport = mail_transport
     mail_runtime = MailRuntime(
-        cipher=cipher, transport=mail_transport, storage=attachment_storage,
+        cipher=cipher,
+        transport=mail_transport,
+        storage=attachment_storage,
     )
     if settings.job_runner_enabled:
         web_push_sender = (
@@ -150,8 +155,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             imap_poller_factory=channel_factory.build_imap_poller,
             attachment_storage=attachment_storage,
             web_push_sender=web_push_sender,
+            android_push_sender=load_android_push(settings, http_client, cipher, SessionLocal),
             extra_handlers={
                 **mail_runtime.registry(),
+                **max_media_registry(
+                    storage=attachment_storage, adapter_factory=channel_factory.build
+                ),
                 DADATA_JOB_TYPE: make_dadata_handler(cipher, http_client),
                 AMO_IMPORT_JOB_TYPE: make_amo_import_handler(
                     cipher=cipher,
@@ -194,6 +203,9 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def request_context(request: Request, call_next):  # type: ignore[no-untyped-def]
         request_id = request.headers.get("x-request-id", "")[:128] or str(uuid.uuid4())
+        # A QR link grants a download, so redact even malformed and expired paths.
+        apk_download = request.url.path.startswith("/api/v1/android/download/")
+        log_path = "/api/v1/android/download/[redacted]" if apk_download else request.url.path
         started = time.perf_counter()
         try:
             response = await call_next(request)
@@ -203,7 +215,7 @@ def create_app() -> FastAPI:
                 extra={
                     "request_id": request_id,
                     "method": request.method,
-                    "path": request.url.path,
+                    "path": log_path,
                 },
             )
             raise
@@ -218,12 +230,15 @@ def create_app() -> FastAPI:
             # must not be retained by browsers or intermediary caches.
             response.headers["Cache-Control"] = "no-store"
             response.headers["Pragma"] = "no-cache"
+        if apk_download:
+            response.headers["Cache-Control"] = "private, no-store"
+            response.headers["Referrer-Policy"] = "no-referrer"
         logging.getLogger("pulse.requests").info(
             "request",
             extra={
                 "request_id": request_id,
                 "method": request.method,
-                "path": request.url.path,
+                "path": log_path,
                 "status_code": response.status_code,
                 "duration_ms": duration_ms,
             },

@@ -1,7 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { useQuery } from "@tanstack/react-query";
-import { CheckCircle2, Paperclip, X } from "lucide-react";
-import { useDeferredValue, useState, type FormEvent, type ReactNode } from "react";
+import { CheckCircle2, Paperclip, Send, X } from "lucide-react";
+import { useDeferredValue, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import { Button } from "../../components/Button";
 import { api, ApiError, remoteEnabled } from "../../lib/api";
@@ -9,10 +9,36 @@ import { useCrm } from "../../state/crm-store";
 import type { ApiDeal, CursorPage } from "../../types/api";
 import type { MailAccount, MailAccountInput, MailAttachment, MailCompose, MailMessage } from "../../types/mail";
 import { fileSize, mailError, parseAddresses, validAddresses } from "./helpers";
+import "./mail-composer.css";
 
-export function MailDialog({ title, description, onClose, children, wide = false }: { title: string; description: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+// Some soft keyboards resize only the visual viewport, leaving 100dvh unchanged.
+function fitComposer(dialog: HTMLDivElement | null) {
+  const viewport = window.visualViewport;
+  if (!viewport || !dialog) return;
+  const resize = () => {
+    if (viewport.scale !== 1) return;
+    dialog.style.setProperty("--compose-height", `${viewport.height}px`);
+    dialog.style.setProperty("--compose-top", `${viewport.offsetTop}px`);
+  };
+  resize();
+  viewport.addEventListener("resize", resize);
+  viewport.addEventListener("scroll", resize);
+  return () => {
+    viewport.removeEventListener("resize", resize);
+    viewport.removeEventListener("scroll", resize);
+  };
+}
+
+export function MailDialog({ title, description, onClose, children, wide = false, initialFocus }: {
+  title: string; description: string; onClose: () => void; children: ReactNode; wide?: boolean; initialFocus?: () => void;
+}) {
   return <Dialog.Root open onOpenChange={(open) => { if (!open) onClose(); }}>
-    <Dialog.Portal><Dialog.Overlay className="dialog-overlay" /><Dialog.Content className={`dialog-content mail-dialog${wide ? " mail-dialog--wide" : ""}`} onPointerDownOutside={(event) => event.preventDefault()}>
+    <Dialog.Portal><Dialog.Overlay className="dialog-overlay" /><Dialog.Content
+      className={`dialog-content mail-dialog${wide ? " mail-dialog--wide" : ""}`}
+      ref={wide ? fitComposer : undefined}
+      onPointerDownOutside={(event) => event.preventDefault()}
+      onOpenAutoFocus={(event) => { if (initialFocus) { event.preventDefault(); initialFocus(); } }}
+    >
       <header className="dialog-header"><div><Dialog.Title>{title}</Dialog.Title><Dialog.Description>{description}</Dialog.Description></div><button className="icon-button" aria-label="Закрыть" type="button" onClick={onClose}><X size={20} /></button></header>
       {children}
     </Dialog.Content></Dialog.Portal>
@@ -24,6 +50,23 @@ const defaultAccount: MailAccountInput = {
   imap_security: "ssl", smtp_host: "smtp.majordomo.ru", smtp_port: 587, smtp_security: "starttls", sync_days: 30,
 };
 
+const serverOptions = {
+  imap: [{ port: 993, security: "ssl" }, { port: 143, security: "starttls" }],
+  smtp: [{ port: 587, security: "starttls" }, { port: 465, security: "ssl" }],
+} as const;
+type Protocol = keyof typeof serverOptions;
+const protocols = ["imap", "smtp"] as const;
+
+function selectedPort(form: MailAccountInput, protocol: Protocol) {
+  return serverOptions[protocol].find(({ port, security }) =>
+    port === form[`${protocol}_port`] && security === form[`${protocol}_security`],
+  )?.port;
+}
+
+function securityLabel(security: "ssl" | "starttls") {
+  return security === "ssl" ? "SSL/TLS" : "STARTTLS";
+}
+
 export function MailAccountEditor({ account, onClose, onSaved, onDisconnect, onConflict }: {
   account?: MailAccount; onClose: () => void; onSaved: (input: MailAccountInput) => Promise<void>;
   onDisconnect?: () => Promise<void>; onConflict: () => Promise<void>;
@@ -32,9 +75,19 @@ export function MailAccountEditor({ account, onClose, onSaved, onDisconnect, onC
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const warningId = useId();
+  const invalid = protocols.filter((protocol) => !selectedPort(form, protocol));
+  const [showServers] = useState(() => invalid.length > 0);
   const update = <K extends keyof MailAccountInput>(key: K, value: MailAccountInput[K]) => setForm((old) => ({ ...old, [key]: value }));
+  function updateConnection(protocol: Protocol, value: string) {
+    const option = serverOptions[protocol].find(({ port }) => String(port) === value);
+    if (!option) return;
+    setForm((old) => ({ ...old, [`${protocol}_port`]: option.port, [`${protocol}_security`]: option.security }));
+  }
   async function submit(event: FormEvent) {
-    event.preventDefault(); setPending(true); setError("");
+    event.preventDefault();
+    if (invalid.length || pending) return;
+    setPending(true); setError("");
     try { await onSaved({ ...form, username: form.username || form.email }); }
     catch (cause) { setError(mailError(cause)); if (cause instanceof ApiError && cause.status === 409) await onConflict(); }
     finally { setPending(false); }
@@ -44,19 +97,34 @@ export function MailAccountEditor({ account, onClose, onSaved, onDisconnect, onC
       {error ? <p className="mail-alert" role="alert">{error}</p> : null}
       <label>Название<input value={form.display_name} maxLength={160} required onChange={(event) => update("display_name", event.target.value)} /></label>
       <label>Адрес почты<input type="email" placeholder="employee@example.com" value={form.email} required disabled={!!account} autoComplete="off" onChange={(event) => update("email", event.target.value)} /></label>
-      <label>{account?.status === "disabled" ? "Пароль для повторного подключения" : account ? "Новый пароль (пусто — оставить текущий)" : "Пароль ящика"}<input type="password" value={form.password} required={!account || (remoteEnabled && !account.has_credentials)} autoComplete="new-password" onChange={(event) => update("password", event.target.value)} /></label>
+      <label>{account?.status === "disabled" ? "Пароль для повторного подключения" : account ? "Новый пароль (пусто — оставить текущий)" : "Пароль ящика"}<input type="password" value={form.password} disabled={!remoteEnabled} required={remoteEnabled && !account?.has_credentials} autoComplete="new-password" onChange={(event) => update("password", event.target.value)} /></label>
       <label>Загрузить историю за дни<input type="number" min={1} max={365} required value={form.sync_days} onChange={(event) => update("sync_days", Number(event.target.value))} /></label>
-      <details className="mail-server-settings"><summary>Серверы IMAP и SMTP · Majordomo</summary>
-        <p>Предустановлены параметры Majordomo. Используется зашифрованное соединение.</p>
+      {invalid.length > 0 && <p id={warningId} className="mail-alert" role="alert">
+        Порт и защита несовместимы ({invalid.map((protocol) =>
+          `${protocol.toUpperCase()} ${form[`${protocol}_port`]} · ${securityLabel(form[`${protocol}_security`])}`,
+        ).join(", ")}). Выберите подходящий вариант в настройках серверов.
+      </p>}
+      <details className="mail-server-settings" open={showServers}><summary>Серверы IMAP и SMTP · Majordomo</summary>
+        <p>Порт и способ шифрования выбираются вместе.</p>
         <label>Логин (по умолчанию адрес почты)<input value={form.username} disabled={!!account} autoComplete="off" onChange={(event) => update("username", event.target.value)} /></label>
-        <div className="mail-form__row"><label>Сервер IMAP<input value={form.imap_host} disabled={!!account} required onChange={(event) => update("imap_host", event.target.value)} /></label><label>Порт IMAP<input type="number" min={1} max={65535} value={form.imap_port} disabled={!!account} required onChange={(event) => update("imap_port", Number(event.target.value))} /></label></div>
-        <label>Защита IMAP<select value={form.imap_security} disabled={!!account} onChange={(event) => update("imap_security", event.target.value as "ssl" | "starttls")}><option value="ssl">SSL/TLS</option><option value="starttls">STARTTLS</option></select></label>
-        <div className="mail-form__row"><label>Сервер SMTP<input value={form.smtp_host} disabled={!!account} required onChange={(event) => update("smtp_host", event.target.value)} /></label><label>Порт SMTP<input type="number" min={1} max={65535} value={form.smtp_port} disabled={!!account} required onChange={(event) => update("smtp_port", Number(event.target.value))} /></label></div>
-        <label>Защита SMTP<select value={form.smtp_security} disabled={!!account} onChange={(event) => update("smtp_security", event.target.value as "ssl" | "starttls")}><option value="starttls">STARTTLS</option><option value="ssl">SSL/TLS</option></select></label>
-        {account ? <p>Для смены серверов отключите и заново подключите ящик.</p> : null}
+        {protocols.map((protocol) => <div key={protocol} className="mail-form__row">
+          <label>Сервер {protocol.toUpperCase()}
+            <input value={form[`${protocol}_host`]} disabled={!!account} required onChange={(event) => update(`${protocol}_host`, event.target.value)} />
+          </label>
+          <label>Порт и защита {protocol.toUpperCase()}
+            <select required disabled={pending} value={selectedPort(form, protocol) ?? ""}
+              aria-invalid={invalid.includes(protocol)} aria-describedby={invalid.includes(protocol) ? warningId : undefined}
+              onChange={(event) => updateConnection(protocol, event.target.value)}>
+              {invalid.includes(protocol) && <option value="" disabled>Выберите вариант</option>}
+              {serverOptions[protocol].map(({ port, security }) =>
+                <option key={port} value={port}>{securityLabel(security)} · {port}</option>)}
+            </select>
+          </label>
+        </div>)}
+        {account ? <p>Для смены адреса сервера или логина отключите и заново подключите ящик.</p> : null}
       </details>
       {!remoteEnabled ? <p className="mail-muted">Демонстрационный режим: подключение к серверам и отправка писем не выполняются. Не вводите настоящий пароль.</p> : null}
-      <div className="dialog-actions"><Button type="button" onClick={onClose} disabled={pending}>Отмена</Button><Button variant="primary" type="submit" disabled={pending}>{pending ? "Сохраняем…" : account?.status === "disabled" ? "Подключить повторно" : account ? "Сохранить настройки" : "Подключить ящик"}</Button></div>
+      <div className="dialog-actions"><Button type="button" onClick={onClose} disabled={pending}>Отмена</Button><Button variant="primary" type="submit" disabled={pending || invalid.length > 0}>{pending ? "Сохраняем…" : account?.status === "disabled" ? "Подключить повторно" : account ? "Сохранить настройки" : "Подключить ящик"}</Button></div>
     </form>
     {account && account.status !== "disabled" && onDisconnect ? <div className="mail-disconnect">
       {confirmDisconnect ? <><p>Отключить ящик? Синхронизация остановится, доступ к письмам в почте закроется. Копии в сделках сохранятся.</p><Button variant="danger" disabled={pending} onClick={() => { setPending(true); void onDisconnect().catch((cause: unknown) => { setError(mailError(cause)); if (cause instanceof ApiError && cause.status === 409) void onConflict(); }).finally(() => setPending(false)); }}>Да, отключить ящик</Button><Button variant="ghost" onClick={() => setConfirmDisconnect(false)} disabled={pending}>Оставить</Button></> : <Button variant="ghost" onClick={() => setConfirmDisconnect(true)}>Отключить ящик</Button>}
@@ -73,6 +141,7 @@ export function MailComposer({ account, initial, draft, forward, forwardedAttach
   const [to, setTo] = useState(initial.to_addresses.join(", "));
   const [cc, setCc] = useState(initial.cc_addresses.join(", "));
   const [bcc, setBcc] = useState(initial.bcc_addresses.join(", "));
+  const [showCopies, setShowCopies] = useState(Boolean(cc || bcc));
   const [subject, setSubject] = useState(initial.subject);
   const [body, setBody] = useState(initial.body_text);
   const [signature, setSignature] = useState("");
@@ -83,6 +152,17 @@ export function MailComposer({ account, initial, draft, forward, forwardedAttach
   const [closeConfirm, setCloseConfirm] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const recipient = useRef<HTMLInputElement>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const attachmentCount = files.length + (saved?.attachments.length ?? (forward ? forwardedAttachments.length : 0));
+  function focusField() {
+    if (initial.reply_to_message_id && initial.to_addresses.length) {
+      editor.current?.focus();
+      editor.current?.setSelectionRange(0, 0);
+    } else {
+      recipient.current?.focus();
+    }
+  }
   const change = (fn: () => void) => { fn(); setDirty(true); setNotice(""); };
   const close = () => { if (pending) return; if (dirty || files.length) setCloseConfirm(true); else onClose(); };
   async function save(send: boolean) {
@@ -101,22 +181,61 @@ export function MailComposer({ account, initial, draft, forward, forwardedAttach
       }
     } finally { setPending(false); }
   }
-  return <MailDialog title={draft ? "Редактировать черновик" : "Новое письмо"} description={`От: ${account.display_name} <${account.email}>`} onClose={close} wide>
-    <form className="mail-form" onSubmit={(event) => { event.preventDefault(); void save(true); }}>
-      {error ? <p className="mail-alert" role="alert">{error}</p> : null}
-      {notice ? <p className="mail-success" role="status"><CheckCircle2 size={16} />{notice}</p> : null}
-      {forward && !saved && forwardedAttachments.length ? <p className="mail-muted">Вложения исходного письма ({forwardedAttachments.length}) будут добавлены к черновику при сохранении. После сохранения их можно удалить.</p> : null}
-      <label>Кому<input value={to} placeholder="client@example.com" onChange={(event) => change(() => setTo(event.target.value))} /></label>
-      <div className="mail-form__row"><label>Копия<input value={cc} onChange={(event) => change(() => setCc(event.target.value))} /></label><label>Скрытая копия<input value={bcc} onChange={(event) => change(() => setBcc(event.target.value))} /></label></div>
-      <label>Тема<input value={subject} maxLength={998} onChange={(event) => change(() => setSubject(event.target.value))} /></label>
-      <label>Текст письма<textarea rows={11} value={body} maxLength={100000} onChange={(event) => change(() => setBody(event.target.value))} /></label>
-      <details><summary>Подпись</summary><label>Текст подписи<textarea rows={2} value={signature} onChange={(event) => setSignature(event.target.value)} /></label><Button type="button" compact disabled={!signature.trim()} onClick={() => change(() => { setBody((old) => `${old}\n\n${signature.trim()}`); setSignature(""); })}>Добавить подпись в письмо</Button></details>
-      {saved?.attachments.map((attachment) => <span key={attachment.id} className="mail-attachment"><Paperclip size={14} /><span>{attachment.original_filename} · {fileSize(attachment.size_bytes)}</span><button className="icon-button" type="button" disabled={pending} aria-label={`Удалить вложение ${attachment.original_filename}`} onClick={() => { setPending(true); setError(""); void onRemoveAttachment(saved, attachment).then(setSaved).catch((cause: unknown) => { setError(mailError(cause)); if (cause instanceof ApiError && cause.status === 409) void onConflict(saved.id).then(setSaved).catch(() => undefined); }).finally(() => setPending(false)); }}><X size={15} /></button></span>)}
-      {files.map((file, index) => <div key={`${file.name}-${index}`} className="mail-attachment"><Paperclip size={14} /><span>{file.name} · {fileSize(file.size)}</span><button type="button" className="icon-button" aria-label={`Убрать ${file.name}`} onClick={() => change(() => setFiles((current) => current.filter((_, item) => item !== index)))}><X size={15} /></button></div>)}
-      <label className="mail-file-label"><Paperclip size={17} />Прикрепить файлы<input aria-label="Прикрепить файлы" type="file" multiple onChange={(event) => { const selected = Array.from(event.target.files ?? []); change(() => setFiles((old) => [...old, ...selected])); event.target.value = ""; }} /></label>
-      <p className="mail-muted">Черновик сохраняется по кнопке. Текст не записывается в хранилище браузера.</p>
-      <div className="dialog-actions"><Button type="button" onClick={close} disabled={pending}>Закрыть</Button><Button type="button" onClick={() => void save(false)} disabled={pending}>Сохранить черновик</Button><Button variant="primary" type="submit" disabled={pending || account.status === "disabled"}>{pending ? "Сохраняем…" : "Отправить"}</Button></div>
-      {closeConfirm ? <div className="mail-alert"><p>Закрыть редактор и потерять несохранённые изменения?</p><Button type="button" onClick={() => setCloseConfirm(false)}>Продолжить редактирование</Button><Button type="button" variant="danger" onClick={onClose}>Закрыть без сохранения</Button></div> : null}
+  const title = draft ? "Редактировать черновик" : forward ? "Пересылка письма" : initial.reply_to_message_id ? "Ответ на письмо" : "Новое письмо";
+  return <MailDialog title={title} description={`От: ${account.display_name} <${account.email}>`} onClose={close} initialFocus={focusField} wide>
+    <form className="mail-form mail-compose" onSubmit={(event) => event.preventDefault()} onKeyDown={(event) => {
+      if ((event.ctrlKey || event.metaKey) && (event.code === "KeyS" || event.key.toLowerCase() === "s")) {
+        event.preventDefault();
+        if (!pending && !closeConfirm && !event.repeat) void save(false);
+      }
+    }}>
+      <fieldset className="mail-compose__fields" disabled={closeConfirm}>
+        <div className="mail-compose__recipients">
+          <label>Кому<input ref={recipient} readOnly={pending} inputMode="email" autoCapitalize="none" value={to} placeholder="client@example.com" onChange={(event) => change(() => setTo(event.target.value))} /></label>
+          {!showCopies && <Button type="button" variant="ghost" compact title="Добавить копию и скрытую копию" onClick={() => setShowCopies(true)}>Копия</Button>}
+        </div>
+        {showCopies && <div className="mail-form__row">
+          <label>Копия<input readOnly={pending} inputMode="email" autoCapitalize="none" value={cc} onChange={(event) => change(() => setCc(event.target.value))} /></label>
+          <label>Скрытая копия<input readOnly={pending} inputMode="email" autoCapitalize="none" value={bcc} onChange={(event) => change(() => setBcc(event.target.value))} /></label>
+        </div>}
+        <label>Тема<input readOnly={pending} value={subject} maxLength={998} onChange={(event) => change(() => setSubject(event.target.value))} /></label>
+        <label className="mail-compose__body">Текст письма<textarea ref={editor} readOnly={pending} rows={10} value={body} maxLength={100000} onChange={(event) => change(() => setBody(event.target.value))} /></label>
+        <details>
+          <summary>Подпись</summary>
+          <label>Текст подписи<textarea rows={2} value={signature} onChange={(event) => setSignature(event.target.value)} /></label>
+          <Button type="button" compact disabled={pending || !signature.trim()} onClick={() => change(() => { setBody((old) => `${old}\n\n${signature.trim()}`); setSignature(""); })}>Добавить подпись в письмо</Button>
+        </details>
+        {forward && !saved && forwardedAttachments.length ? <p className="mail-muted">Вложения исходного письма ({forwardedAttachments.length}) будут добавлены к черновику при сохранении. После сохранения их можно удалить.</p> : null}
+        {saved?.attachments.map((attachment) => <span key={attachment.id} className="mail-attachment"><Paperclip size={14} /><span>{attachment.original_filename} · {fileSize(attachment.size_bytes)}</span><button className="icon-button" type="button" disabled={pending} aria-label={`Удалить вложение ${attachment.original_filename}`} onClick={() => { setPending(true); setError(""); void onRemoveAttachment(saved, attachment).then(setSaved).catch((cause: unknown) => { setError(mailError(cause)); if (cause instanceof ApiError && cause.status === 409) void onConflict(saved.id).then(setSaved).catch(() => undefined); }).finally(() => setPending(false)); }}><X size={15} /></button></span>)}
+        {files.map((file, index) => <div key={`${file.name}-${index}`} className="mail-attachment"><Paperclip size={14} /><span>{file.name} · {fileSize(file.size)}</span><button type="button" className="icon-button" disabled={pending} aria-label={`Убрать ${file.name}`} onClick={() => change(() => setFiles((current) => current.filter((_, item) => item !== index)))}><X size={15} /></button></div>)}
+        <p className="mail-muted">Сохраните черновик кнопкой или сочетанием Ctrl / ⌘ + S. Текст не записывается в хранилище браузера.</p>
+      </fieldset>
+      <footer className="mail-compose__footer">
+        {closeConfirm ? <div className="mail-alert" role="alert">
+          <p>Закрыть редактор и потерять несохранённые изменения?</p>
+          <Button type="button" onClick={() => setCloseConfirm(false)}>Продолжить редактирование</Button>
+          <Button type="button" variant="danger" onClick={onClose}>Закрыть без сохранения</Button>
+        </div> : <>
+          {error ? <p className="mail-alert" role="alert">{error}</p> : null}
+          {notice ? <p className="mail-success" role="status"><CheckCircle2 size={16} />{notice}</p> : null}
+          <div className="mail-compose__actions">
+            <label className="mail-file-label" title="Прикрепить файлы">
+              <Paperclip size={19} /><span>Прикрепить файлы</span>{attachmentCount > 0 && <strong>{attachmentCount}</strong>}
+              <input aria-label="Прикрепить файлы" disabled={pending} type="file" multiple onChange={(event) => {
+                const selected = Array.from(event.target.files ?? []);
+                if (selected.length) change(() => setFiles((old) => [...old, ...selected]));
+                event.target.value = "";
+              }} />
+            </label>
+            <Button type="button" aria-label="Сохранить черновик" aria-keyshortcuts="Control+S Meta+S" title="Сохранить черновик (Ctrl / ⌘ + S)" onClick={() => void save(false)} disabled={pending}>
+              <span>Сохранить черновик</span><span>Черновик</span>
+            </Button>
+            <Button variant="primary" type="button" onClick={() => void save(true)} disabled={pending || account.status === "disabled"}>
+              <Send size={16} />{pending ? "Сохраняем…" : "Отправить"}
+            </Button>
+          </div>
+        </>}
+      </footer>
     </form>
   </MailDialog>;
 }

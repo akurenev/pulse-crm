@@ -58,6 +58,10 @@ class AccountCreate(BaseModel):
 
 class AccountUpdate(BaseModel):
     expected_version: int = Field(ge=1)
+    imap_port: int | None = None
+    imap_security: Literal["ssl", "starttls"] | None = None
+    smtp_port: int | None = None
+    smtp_security: Literal["ssl", "starttls"] | None = None
     display_name: str | None = Field(default=None, max_length=160)
     password: str | None = Field(default=None, min_length=1, max_length=4096, repr=False)
     status: Literal["active", "disabled"] | None = None
@@ -91,6 +95,7 @@ class AccountRead(BaseModel):
     last_synced_at: datetime | None
     last_error: str | None
     has_credentials: bool
+    is_default: bool
     version: int
     created_at: datetime
     updated_at: datetime
@@ -98,6 +103,20 @@ class AccountRead(BaseModel):
 
 class AccountPage(BaseModel):
     items: list[AccountRead]
+
+
+class AccountPreferences(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_ids: list[uuid.UUID] = Field(min_length=1, max_length=100)
+    default_account_id: uuid.UUID | None
+
+    @model_validator(mode="after")
+    def validate_selection(self) -> AccountPreferences:
+        if len(set(self.account_ids)) != len(self.account_ids):
+            raise ValueError("mail accounts cannot be repeated")
+        if self.default_account_id is not None and self.default_account_id not in self.account_ids:
+            raise ValueError("default account must belong to the list")
+        return self
 
 
 class FolderRead(BaseModel):

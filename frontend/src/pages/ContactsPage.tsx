@@ -1,3 +1,4 @@
+import { ContactTopics } from "../features/max/Related";
 import * as Dialog from "@radix-ui/react-dialog";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Building2, ChevronLeft, ChevronRight, ExternalLink, Pencil, Plus, RefreshCw, Search, Trash2, Users, X } from "lucide-react";
@@ -848,6 +849,7 @@ export default function ContactsPage() {
               {selectedContactDeals.map((deal) => <Link className="record-related-row" key={deal.id} to={`/deals?deal=${encodeURIComponent(deal.id)}`} aria-label={`Открыть сделку ${deal.title}`}><span><strong>{deal.title}</strong><small>{formatLongDate(deal.updated_at)}</small></span><span className="record-related-row__value"><b>{formatMoney(Number(deal.amount ?? 0))}</b><ExternalLink size={14} aria-hidden="true" /></span></Link>)}
               {!remoteEnabled || (!contactDealsQuery.isLoading && !selectedContactDeals.length) ? <p className="empty-copy">Связанные сделки появятся здесь.</p> : null}
             </section> : null}
+            {selectedContact && !contactEditing && <ContactTopics contactId={selectedContact.id} />}
             {selectedCompany && !companyEditing ? <section className="record-purchases">
               <h3>Контакты компании</h3>
               {companyContactsQuery.isLoading ? <p className="empty-copy">Загружаем контакты…</p> : null}

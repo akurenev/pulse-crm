@@ -25,6 +25,37 @@ from app.integrations.models import (
 from app.models import DeliveryStatus, OutboxEvent
 
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# The original in_app option includes a push mirror for subscribed devices.
+IN_APP_CHANNELS = frozenset({"in_app", "in_app_only"})
+EMPLOYEE_RULE_CHANNELS = IN_APP_CHANNELS | {"push"}
+
+
+# Persist the recipient policy in the existing event key. Rules can change or
+# disappear before a delayed notification or its push mirrors are dispatched.
+ASSIGNEE_SUFFIX = ":recipient:deal_assignee"
+
+
+def uses_deal_assignee(
+    recipients: list[dict[str, Any]],
+    *,
+    audience: NotificationAudience,
+    channel: str,
+    event_type: str,
+) -> bool:
+    if not any(isinstance(r, dict) and r.get("kind") == "deal_assignee" for r in recipients):
+        return False
+    if (
+        audience is not NotificationAudience.employee
+        or channel not in EMPLOYEE_RULE_CHANNELS
+        or event_type != "message.inbound.received"
+        or recipients != [{"kind": "deal_assignee"}]
+    ):
+        raise ValueError("invalid deal assignee notification rule")
+    return True
+
+
+def requires_deal_assignment(delivery: NotificationDelivery) -> bool:
+    return (delivery.dedupe_key or "").endswith(ASSIGNEE_SUFFIX)
 
 
 class NotificationConsentError(ValueError):
@@ -120,6 +151,8 @@ async def queue_notification(
         raise PermissionError("notification configuration belongs to another workspace")
     if template.channel != channel or (rule is not None and rule.channel != channel):
         raise ValueError("notification channel does not match its template or rule")
+    if audience is NotificationAudience.client and channel in EMPLOYEE_RULE_CHANNELS:
+        raise ValueError("internal notification channels require a workspace member")
     address = recipient_address.strip()
     if not address or len(address) > 512:
         raise ValueError("invalid notification recipient address")

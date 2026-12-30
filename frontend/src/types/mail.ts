@@ -14,9 +14,15 @@ export interface MailAccount {
   last_synced_at: string | null;
   last_error: string | null;
   has_credentials: boolean;
+  is_default: boolean;
   version: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface MailAccountPreferences {
+  account_ids: string[];
+  default_account_id: string | null;
 }
 
 export interface MailFolder {

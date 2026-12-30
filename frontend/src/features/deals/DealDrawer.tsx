@@ -20,7 +20,7 @@ import {
   UserRoundCheck,
   X,
 } from "lucide-react";
-import { useDeferredValue, useEffect, useId, useState, type FormEvent } from "react";
+import { lazy, Suspense, useDeferredValue, useEffect, useId, useState, type FormEvent } from "react";
 
 import { Avatar } from "../../components/Avatar";
 import { Button } from "../../components/Button";
@@ -31,6 +31,7 @@ import { DealMutationInProgressError } from "../../state/crm-store";
 import type { ApiActivity, ApiAttachmentDownload, ApiCompany, ApiContact, ApiCustomField, ApiNoteAttachment, CursorPage } from "../../types/api";
 import type { Deal, Pipeline, UserSummary } from "../../types/crm";
 
+const DealTopics = lazy(() => import("../max/Related").then(({ DealTopics }) => ({ default: DealTopics })));
 const MAX_NOTE_FILES = 5;
 const MAX_NOTE_FILE_BYTES = 20 * 1024 * 1024;
 const NOTE_FILE_ACCEPT = ".jpg,.jpeg,.png,.gif,.webp,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.odp,.rtf,.txt,.csv";
@@ -415,7 +416,11 @@ export function DealDrawer({ deal, pipeline, assignees, canAccessCompanies = tru
               </Tabs.Content>
 
               <Tabs.Content value="messages" className="drawer-section drawer-section--messages">
-                <DrawerMessages deal={deal} onSubmit={handleMessage} onRetryMessage={onRetryMessage} error={messageError} expanded />
+                <Suspense fallback={<p>Загружаем переписку…</p>}>
+                  <DealTopics key={deal.id} dealId={deal.id} legacy={remoteEnabled && deal.messages.length > 0}>
+                    <DrawerMessages deal={deal} onSubmit={handleMessage} onRetryMessage={onRetryMessage} error={messageError} expanded />
+                  </DealTopics>
+                </Suspense>
               </Tabs.Content>
 
               <Tabs.Content value="history" className="drawer-section">

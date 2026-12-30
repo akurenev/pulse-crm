@@ -10,7 +10,7 @@ from app.integrations.channels.base import (
     OutboundAttachment,
 )
 from app.integrations.channels.email import EmailAdapter, EmailEnvelope
-from app.integrations.channels.max import MaxAdapter
+from app.integrations.channels.max import MaxAdapter, MaxBotInfo
 from app.integrations.channels.telegram import TelegramAdapter
 
 
@@ -22,9 +22,16 @@ class FakeTransport:
         text: str,
         reply_to_message_id: str | None,
         attachments: tuple[OutboundAttachment, ...] = (),
+        **options: object,
     ) -> tuple[str, datetime]:
-        del chat_id, text, reply_to_message_id, attachments
+        del chat_id, text, reply_to_message_id, attachments, options
         return "sent-1", datetime.now(UTC)
+
+    async def inspect_bot(self, url: str, secret: str | None) -> MaxBotInfo:
+        return MaxBotInfo("1", None, False, False)
+
+    async def get_message_body(self, mid: str) -> dict[str, object]:
+        return {"mid": mid}
 
     async def download_file(self, file_id: str) -> bytes:
         return file_id.encode()

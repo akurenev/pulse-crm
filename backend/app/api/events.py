@@ -15,6 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.db import SessionLocal
 from app.integrations.models import Conversation, Message, NotificationDelivery
+from app.integrations.topic_models import ConversationTopic, SupportTicket
+from app.integrations.topics import ticket_access, topic_access
 from app.models import (
     Company,
     Contact,
@@ -53,10 +55,12 @@ def _public_event_payload(
     """Return a minimal invalidation payload, or hide a private user event."""
 
     payload = event.payload if isinstance(event.payload, dict) else {}
-    if event.event_type == "access.changed":
+    if event.event_type in {"access.changed", "topic.read"}:
         recipient_id = payload.get("recipient_id")
         if recipient_id is None or str(recipient_id) != str(user_id):
             return None
+        if event.event_type == "topic.read":
+            return {}
         resource = str(payload.get("resource") or "all")
         return {"resource": resource}
     if event.event_type == "notification.delivered":
@@ -81,7 +85,34 @@ async def _employee_visible_entity_ids(
 ) -> set[uuid.UUID]:
     if not entity_ids:
         return set()
+    if entity_type == "topic":
+        return set(
+            await db.scalars(
+                sa.select(ConversationTopic.id).where(
+                    ConversationTopic.id.in_(entity_ids), topic_access(context)
+                )
+            )
+        )
+    if entity_type == "ticket":
+        return set(
+            await db.scalars(
+                sa.select(SupportTicket.id).where(
+                    SupportTicket.id.in_(entity_ids),
+                    ticket_access(context.workspace_id, context.user_id, list_free=True),
+                )
+            )
+        )
     if entity_type == "message":
+        if not is_employee(context):
+            return set(
+                await db.scalars(
+                    sa.select(Message.id).where(
+                        Message.workspace_id == context.workspace_id,
+                        Message.id.in_(entity_ids),
+                        Message.topic_id.is_(None),
+                    )
+                )
+            )
         return set(
             (
                 await db.scalars(
@@ -90,6 +121,7 @@ async def _employee_visible_entity_ids(
                     .join(Deal, Deal.id == Conversation.deal_id)
                     .where(
                         Message.id.in_(entity_ids),
+                        Message.topic_id.is_(None),
                         Message.workspace_id == context.workspace_id,
                         Deal.workspace_id == context.workspace_id,
                         Deal.deleted_at.is_(None),
@@ -134,7 +166,7 @@ async def _employee_visible_event_ids(
     delivery_events: dict[int, uuid.UUID] = {}
     for event in events:
         payload = event.payload if isinstance(event.payload, dict) else {}
-        if event.event_type == "access.changed":
+        if event.event_type in {"access.changed", "topic.read"}:
             recipient_id = payload.get("recipient_id")
             if recipient_id is not None and str(recipient_id) == str(context.user_id):
                 visible_event_ids.add(event.id)
@@ -149,7 +181,7 @@ async def _employee_visible_event_ids(
                 pass
             continue
         entity_type = str(payload.get("entity_type") or "")
-        if entity_type not in {"deal", "contact", "task", "company", "message"}:
+        if entity_type not in {"deal", "contact", "task", "company", "message", "topic", "ticket"}:
             continue
         try:
             entity_id = uuid.UUID(str(payload.get("entity_id")))
@@ -181,7 +213,12 @@ async def _employee_visible_event_ids(
                 )
             ).all()
         }
-        targets_by_type: dict[str, set[uuid.UUID]] = {"deal": set(), "task": set()}
+        targets_by_type: dict[str, set[uuid.UUID]] = {
+            "deal": set(),
+            "task": set(),
+            "ticket": set(),
+            "topic": set(),
+        }
         for delivery in deliveries.values():
             if (
                 delivery.target_entity_type in targets_by_type
@@ -189,9 +226,7 @@ async def _employee_visible_event_ids(
             ):
                 targets_by_type[delivery.target_entity_type].add(delivery.target_entity_id)
         visible_targets = {
-            entity_type: await _employee_visible_entity_ids(
-                db, context, entity_type, entity_ids
-            )
+            entity_type: await _employee_visible_entity_ids(db, context, entity_type, entity_ids)
             for entity_type, entity_ids in targets_by_type.items()
             if entity_ids
         }
@@ -329,7 +364,18 @@ async def realtime_events(
                             db, events, stream_context
                         )
                     else:
-                        visible_event_ids = {event.id for event in events}
+                        restricted = [
+                            event
+                            for event in events
+                            if event.payload.get("entity_type") in {"topic", "ticket", "message"}
+                        ]
+                        visible_event_ids = {
+                            event.id for event in events if event not in restricted
+                        }
+                        if restricted:
+                            visible_event_ids.update(
+                                await _employee_visible_event_ids(db, restricted, stream_context)
+                            )
                 if role_changed:
                     data = json.dumps({"resource": "all"}, separators=(",", ":"))
                     yield f"event: access.changed\ndata: {data}\n\n"

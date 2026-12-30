@@ -1,6 +1,6 @@
 const ENTITY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
-const SIMPLE_APP_PATHS = new Set(["/", "/deals", "/tasks", "/contacts", "/activity", "/mail", "/settings", "/mcp/consent"]);
+const SIMPLE_APP_PATHS = new Set(["/", "/deals", "/tasks", "/contacts", "/activity", "/mail", "/more", "/dialogs", "/support", "/settings", "/mcp/consent"]);
 
 export type DeepLinkEntity = "deal" | "task" | "contact" | "company";
 
@@ -61,6 +61,11 @@ export function normalizeInternalAppPath(candidate: unknown, origin?: string): s
     const key = pathname === "/deals" ? "deal" : "task";
     const id = safeEntityId(parsed.searchParams.get(key));
     return id ? entityDeepLink(pathname, id) : pathname;
+  }
+  if (pathname === "/dialogs" || pathname === "/support") {
+    const key = pathname === "/dialogs" ? "topic" : "ticket";
+    const id = safeEntityId(parsed.searchParams.get(key));
+    return id ? `${pathname}?${key}=${id}` : pathname;
   }
   if (pathname === "/contacts") {
     const contactId = safeEntityId(parsed.searchParams.get("contact"));

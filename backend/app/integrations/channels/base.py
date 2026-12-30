@@ -20,6 +20,11 @@ class AttachmentReference:
     filename: str
     content_type: str | None = None
     size_bytes: int | None = None
+    provider_type: str | None = None
+    # Sensitive, temporary provider data. Never serialize into message metadata.
+    download_url: str | None = field(default=None, repr=False)
+    video_token: str | None = field(default=None, repr=False)
+    provider_message_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +62,9 @@ class OutboundMessage:
     recipient_id: str | None = None
     reply_to_message_id: str | None = None
     attachments: tuple[OutboundAttachment, ...] = ()
+    buttons: list[list[dict[str, Any]]] | None = None
+    callback_id: str | None = field(default=None, repr=False)
+    upload_receipt: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

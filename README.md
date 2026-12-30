@@ -5,6 +5,7 @@
 общения, назначает задачи и планирует повторные продажи.
 
 [Руководство пользователя](docs/user-guide.md) ·
+[Памятка по MAX и Android](docs/user-guide/max.md) ·
 [Руководство администратора](docs/admin-guide.md) ·
 [Журнал изменений](CHANGELOG.md)
 
@@ -12,18 +13,18 @@
 
 Один бот принимает заказы и обращения в техподдержку. Клиент выбирает
 **Покупка и заказ** или **Новая заявка в поддержку** в меню бота.
-Для запуска с этими функциями перед сборкой Docker выберите
-[ветку `codex/max-integration`](https://github.com/akurenev/pulse-crm/tree/codex/max-integration).
+Для этого создайте очередь поддержки, подключите бота в разделе
+**Настройки → Интеграции → MAX** и выберите режим **По выбору клиента**.
 
-- **[Диалоги по сделкам](https://github.com/akurenev/pulse-crm/blob/codex/max-integration/docs/user-guide/max.md#sales).**
+- **[Диалоги по сделкам](docs/user-guide/max.md#sales).**
   Менеджер привязывает диалог к контакту и сделке. В карточке сделки
   можно читать сообщения, открывать фотографии и документы, отвечать в MAX.
-- **[Заявки в поддержку](https://github.com/akurenev/pulse-crm/blob/codex/max-integration/docs/user-guide/max.md#support).**
+- **[Заявки в поддержку](docs/user-guide/max.md#support).**
   У каждого обращения свой номер, очередь, исполнитель и статус.
   Если в чате заказа клиент прислал фото ошибки и голосовое сообщение,
   менеджер может передать в поддержку фото, запись и расшифровку.
   Обсуждение цены останется в сделке.
-- **[Распознавание голосовых сообщений](https://github.com/akurenev/pulse-crm/blob/codex/max-integration/docs/user-guide/max.md#media).**
+- **[Распознавание голосовых сообщений](docs/user-guide/max.md#media).**
   При включённом распознавании [tinyasr](https://github.com/dkaraush/tinyasr)
   расшифровывает русскую речь с помощью локальной модели ИИ на сервере CRM.
   Аудио не отправляется в облачные сервисы распознавания. Текст появляется
@@ -31,12 +32,12 @@
   Расшифровку можно исправить. Клиент этих правок не видит.
 
 У каждого сотрудника свои счётчики непрочитанных сообщений. Быстрые ответы
-добавляются в черновик. В [аналитике поддержки](https://github.com/akurenev/pulse-crm/blob/codex/max-integration/docs/user-guide/max.md#analytics)
+добавляются в черновик. В [аналитике поддержки](docs/user-guide/max.md#analytics)
 диспетчер видит нагрузку по исполнителям, среднее время первого ответа
 и долю ответов в срок по SLA.
 
-[Настройка бота и распознавания](https://github.com/akurenev/pulse-crm/blob/codex/max-integration/docs/admin-guide.md#max) ·
-[Памятка для сотрудников со скриншотами](https://github.com/akurenev/pulse-crm/blob/codex/max-integration/docs/user-guide/max.md)
+[Настройка бота и распознавания](docs/admin-guide.md#max) ·
+[Памятка для сотрудников со скриншотами](docs/user-guide/max.md)
 
 ## Возможности
 
@@ -45,10 +46,16 @@
 - **Клиенты.** Связанные карточки контактов и компаний, несколько телефонов
   и адресов почты, [поиск реквизитов по ИНН](docs/user-guide.md#company-inn)
   и [заполнение пустых полей через DaData](docs/user-guide.md#settings-dadata).
-- **Общение.** Общие каналы Email, Telegram и MAX, личная почта сотрудников
+- **Общение.** Общие каналы Email, Telegram и MAX, [личная почта сотрудников](docs/user-guide.md#mail)
   по IMAP/SMTP, вебхуки и формы для сайта.
+- **Поддержка в MAX.** [Заявки](docs/user-guide.md#support-tickets), персональные
+  счётчики непрочитанных сообщений, [быстрые ответы](docs/user-guide.md#max-quick-replies)
+  и [аналитика очередей](docs/user-guide.md#support-analytics).
+- **На телефоне.** [Клиент для Android](docs/user-guide.md#android) открывает
+  почту и другие разделы CRM, принимает фоновые уведомления через Firebase.
+  [Сборка APK и AAB](docs/admin-guide.md#приложение-для-android) выполняется отдельно.
 - **Задачи.** Напоминания о следующей покупке, журнал активности, правила
-  оповещений и Web Push в установленном приложении.
+  оповещений и Web Push в [установленной PWA](docs/user-guide.md#pwa-install).
 - **ИИ для руководителя.** Владелец может [подключить MCP-клиент](docs/user-guide.md#settings-mcp)
   для анализа продаж, задач и повторных покупок. С отдельного разрешения
   доступны проблемные сделки, их контакты и компании. Только чтение.
@@ -161,6 +168,8 @@ uvicorn app.main:app --app-dir backend --reload
   [`PULSE_MAIL_ALLOWED_HOSTS`](docs/admin-guide.md#личные-почтовые-ящики-сотрудников).
 - **Web Push.** Создайте комплект VAPID и задайте все три переменные
   по [инструкции](docs/admin-guide.md#pwa-web-push).
+- **Уведомления Android.** [Настройте Firebase](docs/admin-guide.md#android-push)
+  на сервере. Подключить отправку можно после выпуска APK.
 - **Выгрузка сделок.** По умолчанию отключена. `PULSE_CRM_EXPORT_ENABLED=true`
   разрешает [экспорт в XLSX](docs/user-guide.md#deals-export) владельцу,
   администратору и менеджеру.

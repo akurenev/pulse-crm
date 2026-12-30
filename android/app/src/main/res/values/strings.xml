@@ -1,0 +1,35 @@
+<resources>
+    <string name="app_name">Pulse CRM</string>
+    <string name="push_channel">Уведомления CRM</string>
+    <string name="push_ticket">Обновление заявки в поддержке</string>
+    <string name="push_topic">Новый диалог на разборе</string>
+    <string name="push_mail">Новое письмо в CRM</string>
+    <string name="push_mail_title">Новое письмо</string>
+    <string name="push_task">Напоминание о задаче</string>
+    <string name="push_deal">Обновление по сделке</string>
+    <string name="push_test">Проверка прошла. Уведомления Android работают.</string>
+    <string name="push_general">Новое уведомление в CRM</string>
+    <string name="push_pending">Завершите работу с формой и нажмите на уведомление ещё раз.</string>
+    <string name="setup_title">Подключение к CRM</string>
+    <string name="setup_help">Укажите адрес вашей CRM. После входа откроется раздел «Почта».</string>
+    <string name="setup_label">Адрес CRM</string>
+    <string name="setup_hint" translatable="false">https://crm.example.com</string>
+    <string name="connect">Продолжить</string>
+    <string name="change">Изменить адрес</string>
+    <string name="cancel">Отмена</string>
+    <string name="change_help">При смене адреса закроется текущая сессия на устройстве. Сохраните черновики перед продолжением.</string>
+    <string name="invalid_address">Укажите HTTPS-адрес CRM без пути, логина и параметров.</string>
+    <string name="connection_error">CRM недоступна</string>
+    <string name="connection_help">%1$s\n\nПроверьте интернет и адрес сервера. Для подключения требуется действующий сертификат HTTPS.</string>
+    <string name="reload">Обновить страницу</string>
+    <string name="close_form">Сохраните изменения и закройте форму в CRM.</string>
+    <string name="retry">Повторить</string>
+    <string name="server_menu">Меню подключения</string>
+    <string name="external">Переход за пределы CRM заблокирован.</string>
+    <string name="update_webview">Для сохранения файлов обновите Android System WebView.</string>
+    <string name="file_error">Не удалось открыть выбор файла.</string>
+    <string name="save_error">Файл не удалось сохранить. Запросите его повторно.</string>
+    <string name="partial_file">Ошибка загрузки. Удалите неполный файл и скачайте его снова.</string>
+    <string name="saving">Идёт сохранение файла…</string>
+    <string name="saved">Файл сохранён</string>
+</resources>

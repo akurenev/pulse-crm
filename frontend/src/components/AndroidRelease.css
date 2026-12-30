@@ -1,0 +1,71 @@
+.dialog-content.android-dialog {
+  width: min(570px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  overscroll-behavior: contain;
+}
+.android-dialog .dialog-header { margin-bottom: 16px; }
+.android-dialog .icon-button { flex: none; }
+.settings-section.android-section { max-width: 680px; padding: 22px; }
+
+.android-release {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  color: #536076;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.android-release strong { color: var(--text); font-size: 15px; }
+.android-release [role="alert"] { color: #b42318; }
+.android-release__notice,
+.android-release__empty {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.android-release__notice { color: #087554; }
+.android-release__empty { padding: 16px; border-radius: 10px; background: var(--surface-soft); }
+.android-release__empty svg { flex-shrink: 0; color: var(--accent); }
+.android-release__download {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 22px;
+  align-items: center;
+}
+.android-release__download > svg { border-radius: 10px; outline: 1px solid var(--border); }
+.android-release__download strong { font-size: 18px; }
+.android-release__download p + p { margin-block: 9px 12px; }
+.android-release__actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.android-release__actions .button { min-height: 44px; }
+.android-release__download .button { width: 100%; }
+.android-release__download label { display: block; margin-top: 8px; }
+.android-release__download input {
+  display: block;
+  width: 100%;
+  min-height: 42px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.android-release summary { cursor: pointer; color: var(--accent); }
+.android-release code { display: block; margin-top: 6px; user-select: all; }
+.android-release__publish { display: grid; gap: 9px; padding-top: 16px; border-top: 1px solid var(--border); }
+.android-release__selection { font-weight: 650; color: var(--text); }
+.android-release :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+@media (max-width: 600px) {
+  .dialog-content.android-dialog,
+  .settings-section.android-section { padding: 16px; }
+  .android-dialog .dialog-header { gap: 8px; }
+  .android-dialog .dialog-header h2 { font-size: 18px; }
+  .android-release__download {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: center;
+    text-align: center;
+    gap: 14px;
+  }
+  .android-release__publish .button { flex: 1 0 auto; }
+  .android-release__download input { font-size: 16px; }
+  .user-menu [role="menuitem"] { min-height: 44px; }
+}

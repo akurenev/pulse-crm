@@ -110,6 +110,16 @@ async def process_inbound_event(
             raise InboundRoutingError("inbound channel connection not found")
         adapter = await _resolve(adapter_factory(connection))
         normalized = adapter.normalize_inbound(event.payload)
+        if connection.kind == ChannelKind.max and connection.settings.get("max_mode"):
+            from app.integrations.topic_inbound import route_max
+
+            await route_max(session, event, connection, normalized)
+            return
+        if (
+            connection.kind == ChannelKind.max
+            and normalized.metadata.get("update_type", "message_created") != "message_created"
+        ):
+            return
         await process_normalized_channel_message(
             session,
             event=event,
@@ -203,11 +213,13 @@ async def _route_channel_message(
 ) -> Message:
     route = await _connection_route(session, connection)
     conversation = await session.scalar(
-        sa.select(Conversation).where(
+        sa.select(Conversation)
+        .where(
             Conversation.workspace_id == event.workspace_id,
             Conversation.channel_connection_id == connection.id,
             Conversation.external_thread_id == normalized.thread_id,
-        ).with_for_update()
+        )
+        .with_for_update()
     )
     if conversation is not None:
         duplicate = await session.scalar(

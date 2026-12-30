@@ -12,6 +12,7 @@ import {
   Database,
   FileText,
   Globe2,
+  Headset,
   Mail,
   MessageCircle,
   Pause,
@@ -23,6 +24,7 @@ import {
   RotateCcw,
   Settings2,
   ShieldCheck,
+  Smartphone,
   Trash2,
   Upload,
   UserPlus,
@@ -30,8 +32,12 @@ import {
   Webhook,
   X,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 
+import AndroidRelease from "../components/AndroidRelease";
+import { PublicBotLink } from "../features/max/PublicBotLink";
+import { MaxEditor, QueueSettings } from "../features/max/Settings";
+import { QuickRepliesSettings } from "../features/max/QuickReplies";
 import { Button } from "../components/Button";
 import { contacts as demoContacts } from "../data/demo";
 import { ApiError, api, remoteEnabled } from "../lib/api";
@@ -73,7 +79,7 @@ const DEMO_NOW = "2026-08-28T08:00:00+05:00";
 const demoChannels: ApiChannelConnection[] = [
   { id: "demo-email", kind: "email", name: "Общая почта", status: "active", settings: { address: "sales@example.com" }, default_pipeline_id: "pipeline-repeat-sales", default_stage_id: "new", default_assignee_id: null, has_credentials: true, last_healthcheck_at: DEMO_NOW, last_error: null, version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW },
   { id: "demo-telegram", kind: "telegram", name: "Telegram", status: "active", settings: { username: "@pulse_sales_bot" }, default_pipeline_id: "pipeline-repeat-sales", default_stage_id: "new", default_assignee_id: null, has_credentials: true, last_healthcheck_at: DEMO_NOW, last_error: null, version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW },
-  { id: "demo-max", kind: "max", name: "MAX", status: "degraded", settings: { bot_name: "Pulse Sales" }, default_pipeline_id: "pipeline-repeat-sales", default_stage_id: "new", default_assignee_id: null, has_credentials: false, last_healthcheck_at: null, last_error: "Добавьте токен бота", version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW },
+  { id: "demo-max", max_public_url: "https://max.example.test/demo_bot", kind: "max", name: "MAX", status: "active", settings: { max_mode: "mixed", max_queue_id: "help", max_asr_enabled: true, max_asr_minutes: 10 }, default_pipeline_id: "pipeline-repeat-sales", default_stage_id: "new", default_assignee_id: "user-ak", has_credentials: true, last_healthcheck_at: null, last_error: null, version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW },
 ];
 
 const demoWebhooks: ApiWebhookEndpoint[] = [
@@ -99,9 +105,15 @@ const builtInRequiredFields = [
   ["next_purchase_at", "Следующая покупка"],
 ] as const;
 
+const inboundMessageEvent = "message.inbound.received";
+const dealAssigneeRecipient = "deal_assignee";
+
 const demoRules: ApiNotificationRule[] = [
   demoRule("Новый лид → ответственному в приложении", "lead.created", "in_app", true),
-  demoRule("Входящее сообщение → ответственному в приложении", "message.inbound.received", "in_app", true),
+  {
+    ...demoRule("Входящее сообщение → ответственному в приложении", inboundMessageEvent, "in_app", true),
+    recipients: [{ kind: dealAssigneeRecipient }],
+  },
   demoRule("Задача просрочена → ответственному в приложении", "task.overdue", "in_app", true),
   demoRule("Следующая покупка через 7 дней → клиенту по email", "purchase.due_soon", "email", false, "client"),
 ];
@@ -109,35 +121,68 @@ const demoRules: ApiNotificationRule[] = [
 const defaultNotificationSubjectTemplate = "{event_title}";
 const defaultNotificationBodyTemplate = "{event_summary}";
 
+const notificationChannelLabels: Record<ApiNotificationChannel, string> = {
+  in_app: "В приложении и Push",
+  push: "Push",
+  in_app_only: "Только в приложении",
+  email: "Email",
+  telegram: "Telegram",
+  max: "MAX",
+};
+const notificationChannelsByAudience = {
+  employee: ["in_app", "push", "in_app_only"],
+  client: ["email", "telegram", "max"],
+} as const;
+
+function notificationTemplateName(name: string, channel: ApiNotificationChannel, templates: ApiNotificationTemplate[], current?: ApiNotificationTemplate) {
+  // Templates are unique per name and channel. Switching back must not modify a previous template.
+  const taken = new Set(templates.filter((item) => item.channel === channel && item.id !== current?.id).map((item) => item.name));
+  for (let number = 1; ; number++) {
+    const suffix = number === 1 ? " — шаблон" : ` — шаблон ${number}`;
+    const candidate = name.slice(0, 160 - suffix.length) + suffix;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
 function demoRule(name: string, eventType: string, channel: ApiNotificationChannel, enabled: boolean, audience: "employee" | "client" = "employee"): ApiNotificationRule {
-  return { id: `demo-rule-${eventType}-${channel}`, template_id: `demo-template-${channel}`, name, event_type: eventType, audience, channel, pipeline_id: null, stage_id: null, source_id: null, filters: {}, recipients: [], delay_seconds: 0, require_client_consent: audience === "client", is_enabled: enabled, version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW };
+  return { id: `demo-rule-${eventType}-${channel}`, template_id: `demo-template-${eventType}-${channel}`, name, event_type: eventType, audience, channel, pipeline_id: null, stage_id: null, source_id: null, filters: {}, recipients: [], delay_seconds: 0, require_client_consent: audience === "client", is_enabled: enabled, version: 1, created_at: DEMO_NOW, updated_at: DEMO_NOW };
 }
 
 export default function SettingsPage() {
   const { pipeline, pipelines, deals, loading } = useCrm();
+  const [section, setSection] = useState("pipelines");
+  const integrations = useRef<HTMLButtonElement>(null);
   return (
     <div className="page settings-page">
       <header className="page-header"><div><h1>Настройки</h1><p>Воронки, поля, каналы, интеграции, уведомления и импорт</p></div></header>
-      <Tabs.Root defaultValue="pipelines" orientation="vertical" className="settings-layout">
+      <Tabs.Root value={section} onValueChange={setSection} orientation="vertical" className="settings-layout">
         <Tabs.List className="settings-nav" aria-label="Разделы настроек">
           <Tabs.Trigger value="pipelines"><Settings2 size={18} /> Воронки и поля</Tabs.Trigger>
           <Tabs.Trigger value="users"><Users size={18} /> Пользователи</Tabs.Trigger>
           <Tabs.Trigger value="channels"><MessageCircle size={18} /> Каналы</Tabs.Trigger>
-          <Tabs.Trigger value="integrations"><Plug size={18} /> Интеграции</Tabs.Trigger>
+          <Tabs.Trigger value="queues"><Headset size={18} /> Очереди поддержки</Tabs.Trigger>
+          <Tabs.Trigger ref={integrations} value="integrations"><Plug size={18} /> Интеграции</Tabs.Trigger>
           <Tabs.Trigger value="notifications"><ShieldCheck size={18} /> Оповещения</Tabs.Trigger>
           <Tabs.Trigger value="import"><Database size={18} /> Импорт</Tabs.Trigger>
+          <Tabs.Trigger value="android"><Smartphone size={18} /> Android</Tabs.Trigger>
         </Tabs.List>
         <div className="settings-content">
           <Tabs.Content value="pipelines"><PipelinesPanel currentPipeline={pipeline} dealsCount={deals.length} /></Tabs.Content>
           <Tabs.Content value="users"><InviteUsersPanel /></Tabs.Content>
-          <Tabs.Content value="channels"><ChannelsPanel pipelines={pipelines} currentPipelineId={pipeline.id} routingLoading={loading} /></Tabs.Content>
+          <Tabs.Content value="channels"><ChannelsPanel openMax={() => { setSection("integrations"); integrations.current?.focus(); }} pipelines={pipelines} currentPipelineId={pipeline.id} routingLoading={loading} /></Tabs.Content>
+          <Tabs.Content value="queues"><QueuePanel /></Tabs.Content>
           <Tabs.Content value="integrations">
             <SettingsHeading title="Интеграции" description="Подключения к внешним сервисам" />
+            <MaxIntegration pipelines={pipelines} currentPipelineId={pipeline.id} routingLoading={loading} />
             <DaDataSettings />
             <McpSettings />
           </Tabs.Content>
           <Tabs.Content value="notifications"><NotificationsPanel pipelines={pipelines} /></Tabs.Content>
           <Tabs.Content value="import"><ImportPanel /></Tabs.Content>
+          <Tabs.Content value="android">
+            <SettingsHeading title="Приложение для Android" description="Сотрудники найдут актуальный APK в меню аккаунта." />
+            <section className="settings-section android-section"><AndroidRelease /></section>
+          </Tabs.Content>
         </div>
       </Tabs.Root>
     </div>
@@ -566,18 +611,114 @@ function RequiredFieldsForm({ pipelineName, stage, customFields, initialFields, 
   );
 }
 
-export function ChannelsPanel({ pipelines, currentPipelineId, routingLoading, requireLoadedRouting = remoteEnabled }: { pipelines: Pipeline[]; currentPipelineId: string; routingLoading: boolean; requireLoadedRouting?: boolean }) {
+interface RoutingProps {
+  pipelines: Pipeline[];
+  currentPipelineId: string;
+  routingLoading: boolean;
+}
+
+function useChannels() {
+  const [local, setLocal] = useState(demoChannels);
+  const query = useQuery({
+    queryKey: ["settings", "channels"],
+    queryFn: () => api.get<ApiChannelConnection[]>("/admin/integrations/channels"),
+    enabled: remoteEnabled,
+  });
+  function saveDemo(saved: ApiChannelConnection) {
+    setLocal((items) => items.some((item) => item.id === saved.id)
+      ? items.map((item) => item.id === saved.id ? saved : item) : [saved, ...items]);
+  }
+  return { query, items: remoteEnabled ? query.data ?? [] : local, saveDemo };
+}
+
+export function MaxIntegration({ pipelines, currentPipelineId, routingLoading }: RoutingProps) {
+  const { query, items, saveDemo } = useChannels();
+  const bots = items.filter((channel) => channel.kind === "max");
+  const [editor, setEditor] = useState<ApiChannelConnection | "new" | null>(null);
+  const [conflict, setConflict] = useState("");
+  const assignees = useAssignableUsers(editor ? undefined : []);
+  const card = useRef<HTMLElement>(null);
+  const hasStage = pipelines.some((pipeline) => routableStages(pipeline).length);
+  const disabled = routingLoading || !hasStage;
+
+  function close() {
+    setEditor(null);
+    setConflict("");
+    card.current?.focus();
+  }
+  async function refresh(id: string) {
+    const result = await query.refetch();
+    const current = result.data?.find((item) => item.id === id && item.kind === "max");
+    if (result.isError || !current) {
+      setConflict("Не удалось обновить подключение. Закройте форму и повторите загрузку.");
+      return;
+    }
+    setEditor(current);
+    setConflict("Подключение уже изменено. Проверьте актуальные настройки перед сохранением.");
+  }
+
+  return (
+    <section ref={card} tabIndex={-1} className="integration-settings mx-integration" aria-labelledby="max-title">
+      <header>
+        <span className="import-panel__icon"><Bot size={25} /></span>
+        <div>
+          <h3 id="max-title">MAX</h3>
+          <p>Один бот для продаж и техподдержки. Голосовые сообщения распознаёт tinyasr на сервере CRM.</p>
+        </div>
+        {!query.isLoading && !query.isError && !editor && !bots.length && <span className="status-pill">Не подключено</span>}
+      </header>
+      {routingLoading ? <p role="status">Загружаем воронки…</p> : !hasStage && <p role="alert">Для настройки MAX нужна воронка с открытым этапом.</p>}
+      {conflict && <p role="alert">{conflict}</p>}
+      {editor ? (
+        <MaxEditor key={editor === "new" ? "new" : editor.id + ":" + editor.version}
+          channel={editor === "new" ? undefined : editor} pipelines={pipelines} defaultPipelineId={currentPipelineId}
+          users={assignees.users} routingDisabled={disabled} onCancel={close} onConflict={refresh}
+          onCreated={(saved) => { if (!remoteEnabled) saveDemo(saved); close(); }} />
+      ) : query.isError ? (
+        <div className="integration-settings__actions">
+          <span role="alert">Не удалось загрузить подключения MAX.</span>
+          <Button compact onClick={() => void query.refetch()}>Повторить</Button>
+        </div>
+      ) : query.isLoading ? <p role="status">Проверяем подключение MAX…</p> : <>
+        {bots.map((bot) => (
+          <Fragment key={bot.id}>
+            <button type="button" className="channel-row" aria-label={`Настроить бота MAX · ${bot.name}`}
+              onClick={() => setEditor(bot)}>
+              <span className="channel-icon"><MessageCircle size={19} /></span>
+              <span>
+                <strong>{bot.name}</strong>
+                <small>{bot.settings.max_mode === "mixed" ? "По выбору клиента" : bot.settings.max_mode === "support" ? "В заявки" : bot.settings.max_mode === "sales" ? "В сделки" : "Прежний режим"}</small>
+                {bot.last_error && <small className="settings-inline-error">{bot.last_error}</small>}
+              </span>
+              <StatusPill status={bot.status} /><ChevronRight size={18} aria-hidden="true" />
+            </button>
+            {bot.status === "active" && bot.max_public_url &&
+              <PublicBotLink key={bot.max_public_url} name="Ссылка для клиентов" url={bot.max_public_url} />}
+          </Fragment>
+        ))}
+        <div className="integration-settings__actions">
+          <Button compact variant={bots.length ? "secondary" : "primary"} disabled={disabled} onClick={() => setEditor("new")}>
+            <Plus size={16} />{bots.length ? "Подключить другого бота" : "Подключить бота MAX"}
+          </Button>
+          <QuickRepliesSettings />
+          {!bots.length && <p>Для приёма заявок сначала создайте очередь в разделе «Очереди поддержки».</p>}
+        </div>
+      </>}
+    </section>
+  );
+}
+
+export function ChannelsPanel({ pipelines, currentPipelineId, routingLoading, requireLoadedRouting = remoteEnabled, openMax }: RoutingProps & { requireLoadedRouting?: boolean; openMax?: () => void }) {
   const [editor, setEditor] = useState<"channel" | "webhook" | "form" | null>(null);
   const [editingChannel, setEditingChannel] = useState<ApiChannelConnection | null>(null);
-  const [localChannels, setLocalChannels] = useState(demoChannels);
+  const { query: channelsQuery, items, saveDemo } = useChannels();
+  const channels = items.filter((channel) => channel.kind !== "max");
   const [localWebhooks, setLocalWebhooks] = useState(demoWebhooks);
   const [localForms, setLocalForms] = useState(demoForms);
   const [webhookSecret, setWebhookSecret] = useState<ApiWebhookEndpointCreated | null>(null);
   const [actionError, setActionError] = useState("");
-  const channelsQuery = useQuery({ queryKey: ["settings", "channels"], queryFn: () => api.get<ApiChannelConnection[]>("/admin/integrations/channels"), enabled: remoteEnabled });
   const formsQuery = useQuery({ queryKey: ["settings", "forms"], queryFn: () => api.get<ApiHtmlForm[]>("/admin/integrations/forms"), enabled: remoteEnabled });
   const webhooksQuery = useQuery({ queryKey: ["settings", "webhooks"], queryFn: () => api.get<ApiWebhookEndpoint[]>("/admin/integrations/webhooks"), enabled: remoteEnabled });
-  const channels = remoteEnabled ? channelsQuery.data ?? [] : localChannels;
   const forms = remoteEnabled ? formsQuery.data ?? [] : localForms;
   const webhooks = remoteEnabled ? webhooksQuery.data ?? [] : localWebhooks;
   const loadFailed = channelsQuery.isError || formsQuery.isError || webhooksQuery.isError;
@@ -617,7 +758,7 @@ export function ChannelsPanel({ pipelines, currentPipelineId, routingLoading, re
 
   async function savedChannel(saved: ApiChannelConnection) {
     if (remoteEnabled) await channelsQuery.refetch();
-    else setLocalChannels((items) => items.some((item) => item.id === saved.id) ? items.map((item) => item.id === saved.id ? saved : item) : [saved, ...items]);
+    else saveDemo(saved);
     closeEditor();
   }
   async function refreshChannelAfterConflict(channelId: string) {
@@ -642,6 +783,7 @@ export function ChannelsPanel({ pipelines, currentPipelineId, routingLoading, re
       <SettingsHeading title="Общие каналы компании" action="Подключить канал" actionControls="channel-editor" actionExpanded={editor === "channel"} actionDisabled={routingDisabled} mobileFab onAction={(event) => toggleEditor("channel", event)} />
       <button type="button" className="mobile-fab settings-panel__mobile-add" aria-label="Добавить канал" aria-controls="channel-editor" aria-expanded={editor === "channel"} hidden={editor !== null || editingChannel !== null} disabled={routingDisabled} onClick={(event) => toggleEditor("channel", event)}><Plus size={26} aria-hidden="true" /></button>
       <div className="settings-quick-actions" aria-label="Добавить источник">
+        {openMax && <Button compact onClick={openMax}><Plug size={16} /> MAX в интеграциях</Button>}
         <Button compact disabled={routingDisabled} aria-controls="webhook-editor" aria-expanded={editor === "webhook"} onClick={(event) => toggleEditor("webhook", event)}><Webhook size={16} /> Webhook</Button>
         <Button compact disabled={routingDisabled} aria-controls="html-form-editor" aria-expanded={editor === "form"} onClick={(event) => toggleEditor("form", event)}><Code2 size={16} /> HTML-форма</Button>
       </div>
@@ -665,6 +807,11 @@ export function ChannelsPanel({ pipelines, currentPipelineId, routingLoading, re
 
 function routableStages(pipeline: Pipeline | undefined): Pipeline["stages"] {
   return pipeline?.stages.filter((stage) => stage.stageType !== "won" && stage.stageType !== "lost") ?? [];
+}
+
+function QueuePanel() {
+  const assignees = useAssignableUsers();
+  return <QueueSettings users={assignees.users} />;
 }
 
 function useAssignableUsers(availableUsers?: ApiUser[]) {
@@ -764,7 +911,7 @@ export function ChannelEditor({ channel, pipelines, defaultPipelineId, routingDi
     <SettingsEditor id="channel-editor" title={editing ? `Изменение канала · ${channel?.name}` : "Подключение корпоративного канала"} icon={<Bot size={19} />} onCancel={onCancel}>
       <form onSubmit={(event) => void submit(event)}>
         <div className="settings-form-grid">
-          <label className="field"><span>Тип канала</span><select name="kind" value={kind} disabled={editing} onChange={(event) => { const next = event.target.value as ApiChannelKind; setKind(next); setCredentials(credentialsExample(next)); }}><option value="email">Email (IMAP/SMTP)</option><option value="telegram">Telegram-бот</option><option value="max">MAX-бот</option></select></label>
+          <label className="field"><span>Тип канала</span><select name="kind" value={kind} disabled={editing} onChange={(event) => { const next = event.target.value as ApiChannelKind; setKind(next); setCredentials(credentialsExample(next)); }}><option value="email">Email (IMAP/SMTP)</option><option value="telegram">Telegram-бот</option></select></label>
           <label className="field"><span>Название</span><input name="name" required maxLength={160} placeholder="Например, Общая почта" defaultValue={channel?.name ?? ""} /></label>
           {editing ? <label className="field"><span>Состояние</span><select name="status" value={connectionStatus} onChange={(event) => setConnectionStatus(event.target.value as ApiChannelConnection["status"])}><option value="active">Активен</option><option value="disabled">Выключен</option><option value="degraded">Требует настройки</option></select></label> : null}
           <label className="field"><span>Воронка</span><select name="pipeline_id" value={route.selectedPipeline?.id ?? ""} required disabled={routingDisabled || !pipelines.length} onChange={(event) => route.selectPipeline(event.target.value)}>{!pipelines.length ? <option value="">Воронки недоступны</option> : null}{pipelines.map((pipeline) => <option key={pipeline.id} value={pipeline.id}>{pipeline.name}</option>)}</select></label>
@@ -949,26 +1096,33 @@ function NotificationsPanel({ pipelines }: { pipelines: Pipeline[] }) {
       <SettingsHeading title="Правила оповещений" action="Новое правило" actionControls="notification-rule-editor" actionExpanded={showEditor} mobileFab onAction={toggleEditor} />
       <button type="button" className="mobile-fab settings-panel__mobile-add" aria-label="Добавить правило оповещения" aria-controls="notification-rule-editor" aria-expanded={showEditor} hidden={showEditor || editingRule !== null} onClick={toggleEditor}><Plus size={26} aria-hidden="true" /></button>
       {rulesQuery.isError || templatesQuery.isError ? <SettingsNotice tone="error">Не удалось загрузить правила оповещений.</SettingsNotice> : null}
-      {showEditor || editingRule ? <NotificationEditor key={editingRule ? `${editingRule.id}:${editingRule.version}:${templates.find((item) => item.id === editingRule.template_id)?.version ?? 0}` : "new"} rule={editingRule ?? undefined} template={editingRule ? templates.find((item) => item.id === editingRule.template_id) : undefined} pipelines={pipelines} currentUserId={session?.user.id ?? "demo-user"} currentUser={session?.user ?? undefined} onCancel={closeEditor} onCreated={savedRule} onConflict={refreshRuleAfterConflict} /> : null}
+      {showEditor || editingRule ? <NotificationEditor key={editingRule ? `${editingRule.id}:${editingRule.version}:${templates.find((item) => item.id === editingRule.template_id)?.version ?? 0}` : "new"} rule={editingRule ?? undefined} templates={templates} template={editingRule ? templates.find((item) => item.id === editingRule.template_id) : undefined} pipelines={pipelines} currentUserId={session?.user.id ?? "demo-user"} currentUser={session?.user ?? undefined} onCancel={closeEditor} onCreated={savedRule} onConflict={refreshRuleAfterConflict} /> : null}
       {error ? <SettingsNotice tone="error">{error}</SettingsNotice> : null}
       <section className="rules-list" aria-label="Правила оповещений">
-        {rules.map((rule) => <div key={rule.id}><button type="button" className={`rule-toggle${rule.is_enabled ? " is-on" : ""}`} aria-label={`${rule.is_enabled ? "Выключить" : "Включить"} правило ${rule.name}`} aria-pressed={rule.is_enabled} disabled={savingRuleId === rule.id} onClick={() => void toggleRule(rule)}><i /></button><button type="button" aria-label={`Изменить правило ${rule.name}`} onClick={(event) => editRule(rule, event.currentTarget)} style={{ display: "flex", minWidth: 0, flexDirection: "column", background: "transparent", padding: 0, textAlign: "left" }}><strong>{rule.name}</strong><small>{rule.is_enabled ? "Включено" : "Выключено"} · {notificationChannelLabel(rule.channel)}</small></button><ChevronRight size={18} aria-hidden="true" /></div>)}
+        {rules.map((rule) => <div key={rule.id}><button type="button" className={`rule-toggle${rule.is_enabled ? " is-on" : ""}`} aria-label={`${rule.is_enabled ? "Выключить" : "Включить"} правило ${rule.name}`} aria-pressed={rule.is_enabled} disabled={savingRuleId === rule.id} onClick={() => void toggleRule(rule)}><i /></button><button type="button" aria-label={`Изменить правило ${rule.name}`} onClick={(event) => editRule(rule, event.currentTarget)} style={{ display: "flex", minWidth: 0, flexDirection: "column", background: "transparent", padding: 0, textAlign: "left" }}><strong>{rule.name}</strong><small>{rule.is_enabled ? "Включено" : "Выключено"} · {notificationChannelLabels[rule.channel]}</small></button><ChevronRight size={18} aria-hidden="true" /></div>)}
         {!rules.length && !rulesQuery.isLoading ? <SettingsEmpty icon={<ShieldCheck size={22} />} title="Правил пока нет" text="Создайте шаблон и правило из каталога событий." /> : null}
       </section>
     </>
   );
 }
 
-export function NotificationEditor({ rule, template, pipelines, currentUserId, currentUser, availableUsers, onCancel, onCreated, onConflict }: { rule?: ApiNotificationRule; template?: ApiNotificationTemplate; pipelines: Pipeline[]; currentUserId: string; currentUser?: ApiUser; availableUsers?: ApiUser[]; onCancel: () => void; onCreated: (saved: ApiNotificationRule, savedTemplate: ApiNotificationTemplate) => void | Promise<void>; onConflict?: (ruleId: string) => void | Promise<void> }) {
+export function NotificationEditor({ rule, template, templates = [], pipelines, currentUserId, currentUser, availableUsers, onCancel, onCreated, onConflict }: { rule?: ApiNotificationRule; template?: ApiNotificationTemplate; templates?: ApiNotificationTemplate[]; pipelines: Pipeline[]; currentUserId: string; currentUser?: ApiUser; availableUsers?: ApiUser[]; onCancel: () => void; onCreated: (saved: ApiNotificationRule, savedTemplate: ApiNotificationTemplate) => void | Promise<void>; onConflict?: (ruleId: string) => void | Promise<void> }) {
   const editing = Boolean(rule);
   const initialRecipient = rule?.recipients[0] ?? {};
   const initialRecipientId = typeof initialRecipient.recipient_id === "string" ? initialRecipient.recipient_id : "";
   const initialAddress = typeof initialRecipient.address === "string" ? initialRecipient.address : "";
   const initialContactId = typeof initialRecipient.contact_id === "string" ? initialRecipient.contact_id : "";
   const [audience, setAudience] = useState<"employee" | "client">(rule?.audience ?? "employee");
+  const [eventType, setEventType] = useState(rule?.event_type ?? "lead.created");
   const [channel, setChannel] = useState<ApiNotificationChannel>(rule?.channel ?? "in_app");
-  const [employeeRecipientId, setEmployeeRecipientId] = useState(initialRecipientId || currentUserId);
-  const [recipientAddress, setRecipientAddress] = useState(initialAddress);
+  const canNotifyDealAssignee = audience === "employee" && eventType === inboundMessageEvent
+    && notificationChannelsByAudience.employee.some((value) => value === channel);
+  const [employeeRecipient, setEmployeeRecipient] = useState(
+    initialRecipient.kind === dealAssigneeRecipient
+      ? (canNotifyDealAssignee ? dealAssigneeRecipient : "")
+      : initialRecipientId || currentUserId,
+  );
+  const [recipientAddress, setRecipientAddress] = useState(rule?.audience === "client" ? initialAddress : "");
   const [contactId, setContactId] = useState(initialContactId);
   const [pipelineId, setPipelineId] = useState(rule?.pipeline_id ?? "");
   const [stageId, setStageId] = useState(rule?.stage_id ?? "");
@@ -986,22 +1140,28 @@ export function NotificationEditor({ rule, template, pipelines, currentUserId, c
   const selectedPipeline = pipelines.find((pipeline) => pipeline.id === pipelineId);
   const clientRequiresReapproval = audience === "client" && (!rule || rule.audience !== "client" || rule.channel !== channel || initialContactId !== contactId || initialAddress !== recipientAddress.trim());
 
-  useEffect(() => {
-    if (!pipelineId || selectedPipeline) return;
-    setPipelineId("");
-    setStageId("");
-  }, [pipelineId, selectedPipeline]);
+  // Never silently widen an existing notification to all pipelines while routing data loads.
+  const missingPipeline = Boolean(pipelineId && !selectedPipeline);
+  const missingStage = Boolean(stageId && !selectedPipeline?.stages.some((stage) => stage.id === stageId));
 
-  useEffect(() => {
-    if (!stageId || selectedPipeline?.stages.some((stage) => stage.id === stageId)) return;
-    setStageId("");
-  }, [selectedPipeline, stageId]);
+  function changeEventType(value: string) {
+    setEventType(value);
+    if (value !== inboundMessageEvent && employeeRecipient === dealAssigneeRecipient) setEmployeeRecipient("");
+  }
 
   function changeAudience(value: "employee" | "client") {
+    if (value === "client" && employeeRecipient === dealAssigneeRecipient) setEmployeeRecipient("");
     setAudience(value);
     setEnabled(value === "employee");
-    if (value === "employee") setChannel("in_app");
-    else if (channel === "in_app") setChannel("email");
+    setChannel(notificationChannelsByAudience[value][0]);
+  }
+
+  function changeChannel(value: ApiNotificationChannel) {
+    setChannel(value);
+    if (value === "email") {
+      const contact = clientContacts.find((item) => item.id === contactId);
+      if (contact?.email) setRecipientAddress(contact.email);
+    }
   }
 
   function changeContact(value: string) {
@@ -1022,15 +1182,19 @@ export function NotificationEditor({ rule, template, pipelines, currentUserId, c
     setSaving(true);
     setError("");
     try {
-      const address = audience === "employee" ? employeeRecipientId : recipientAddress.trim();
-      if (audience === "employee" && !address) throw new Error("Выберите сотрудника для оповещения.");
-      let recipient: Record<string, string> = audience === "employee"
-        ? { address, recipient_id: address }
-        : { address };
-      const recipientChanged = audience === "client" && (!rule || rule.audience !== "client" || rule.channel !== channel || initialContactId !== contactId || initialAddress !== address);
-      if (audience === "client") {
+      if (missingPipeline || missingStage) throw new Error("Проверьте выбранную воронку и этап перед сохранением.");
+      let recipient: Record<string, string>;
+      if (audience === "employee") {
+        if (!employeeRecipient || (employeeRecipient === dealAssigneeRecipient && !canNotifyDealAssignee)) {
+          throw new Error("Выберите сотрудника для оповещения.");
+        }
+        recipient = employeeRecipient === dealAssigneeRecipient
+          ? { kind: dealAssigneeRecipient }
+          : { address: employeeRecipient, recipient_id: employeeRecipient };
+      } else {
+        const address = recipientAddress.trim();
         if (!contactId || !address) throw new Error("Выберите клиента и адрес получателя.");
-        if (recipientChanged) {
+        if (clientRequiresReapproval) {
           if (data.get("consent_confirmed") !== "on") throw new Error("Подтвердите основание согласия клиента.");
           const evidenceText = String(data.get("consent_evidence") ?? "").trim();
           if (!evidenceText) throw new Error("Опишите, где и когда клиент дал согласие.");
@@ -1044,7 +1208,7 @@ export function NotificationEditor({ rule, template, pipelines, currentUserId, c
       }
       const body = String(data.get("body")).trim();
       if (rule && !template) throw new Error("Шаблон правила ещё не загружен. Обновите страницу и повторите.");
-      const templateName = `${name} — шаблон`;
+      const templateName = notificationTemplateName(name, channel, templates, template);
       const subjectTemplate = channel === "email" ? "Событие в Pulse CRM" : defaultNotificationSubjectTemplate;
       let savedTemplate: ApiNotificationTemplate;
       if (remoteEnabled) {
@@ -1059,17 +1223,17 @@ export function NotificationEditor({ rule, template, pipelines, currentUserId, c
       } else if (rule && template && template.channel === channel) {
         savedTemplate = { ...template, name: templateName, body_template: body, subject_template: subjectTemplate, version: template.version + 1, updated_at: new Date().toISOString() };
       } else {
-        savedTemplate = demoTemplate(templateName, channel, body);
+        savedTemplate = { ...demoTemplate(templateName, channel, body), subject_template: subjectTemplate };
       }
-      const nextEnabled = audience === "client" ? (rule?.audience === "client" && !recipientChanged ? rule.is_enabled : false) : enabled;
-      const payload = { template_id: savedTemplate.id, name, event_type: String(data.get("event_type")), audience, channel, pipeline_id: pipelineId || null, stage_id: pipelineId && stageId ? stageId : null, source_id: null, filters: rule?.filters ?? {}, recipients: [recipient], delay_seconds: Math.max(0, Number(data.get("delay_minutes")) || 0) * 60, require_client_consent: true, is_enabled: nextEnabled };
+      const nextEnabled = audience === "client" ? (rule?.audience === "client" && !clientRequiresReapproval ? rule.is_enabled : false) : enabled;
+      const payload = { template_id: savedTemplate.id, name, event_type: eventType, audience, channel, pipeline_id: pipelineId || null, stage_id: pipelineId && stageId ? stageId : null, source_id: rule?.source_id ?? null, filters: rule?.filters ?? {}, recipients: [recipient], delay_seconds: Math.max(0, Number(data.get("delay_minutes")) || 0) * 60, require_client_consent: true, is_enabled: nextEnabled };
       const saved = remoteEnabled
         ? rule
           ? await api.patch<ApiNotificationRule>(`/admin/integrations/notification-rules/${rule.id}`, { expected_version: rule.version, ...payload })
           : await api.post<ApiNotificationRule>("/admin/integrations/notification-rules", payload)
         : rule
           ? { ...rule, ...payload, version: rule.version + 1, updated_at: new Date().toISOString() }
-          : { ...demoRule(payload.name, payload.event_type, channel, payload.is_enabled, audience), template_id: savedTemplate.id, pipeline_id: payload.pipeline_id, stage_id: payload.stage_id, recipients: payload.recipients, delay_seconds: payload.delay_seconds };
+          : { ...demoRule(payload.name, payload.event_type, channel, payload.is_enabled, audience), id: crypto.randomUUID(), template_id: savedTemplate.id, pipeline_id: payload.pipeline_id, stage_id: payload.stage_id, recipients: payload.recipients, delay_seconds: payload.delay_seconds };
       await onCreated(saved, savedTemplate);
     } catch (reason) {
       if (rule && reason instanceof ApiError && reason.status === 409) await onConflict?.(rule.id);
@@ -1083,22 +1247,61 @@ export function NotificationEditor({ rule, template, pipelines, currentUserId, c
       <form onSubmit={(event) => void submit(event)}>
         <div className="settings-form-grid">
           <label className="field"><span>Название правила</span><input name="name" required maxLength={160} placeholder="Новый лид — владельцу" defaultValue={rule?.name ?? ""} /></label>
-          <label className="field"><span>Событие</span><select name="event_type" defaultValue={rule?.event_type ?? "lead.created"}>{notificationEvents.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
+          <label className="field"><span>Событие</span><select name="event_type" value={eventType} onChange={(event) => changeEventType(event.target.value)}>{notificationEvents.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
           <label className="field"><span>Получатель</span><select name="audience" value={audience} onChange={(event) => changeAudience(event.target.value as "employee" | "client")}><option value="employee">Сотрудник</option><option value="client">Клиент с согласием</option></select></label>
-          <label className="field"><span>Канал</span><select name="channel" value={channel} onChange={(event) => { const next = event.target.value as ApiNotificationChannel; setChannel(next); if (audience === "client" && next === "email") { const contact = clientContacts.find((item) => item.id === contactId); if (contact?.email) setRecipientAddress(contact.email); } }}><option value="in_app" disabled={audience === "client"}>В приложении</option>{audience === "client" ? <><option value="email">Email</option><option value="telegram">Telegram</option><option value="max">MAX</option></> : null}</select></label>
+          <label className="field">
+            <span>Канал</span>
+            <select name="channel" value={channel} onChange={(event) => changeChannel(event.target.value as ApiNotificationChannel)}>
+              {notificationChannelsByAudience[audience].map((value) => <option key={value} value={value}>{notificationChannelLabels[value]}</option>)}
+            </select>
+          </label>
           {audience === "client" ? <label className="field"><span>Клиент</span><select aria-label="Клиент" name="contact_id" value={contactId} onChange={(event) => changeContact(event.target.value)} required><option value="">Выберите контакт</option>{clientContacts.map((contact) => <option key={contact.id} value={contact.id}>{contact.name}</option>)}</select></label> : null}
-          {audience === "employee" ? <label className="field"><span>Сотрудник</span><select name="employee_recipient_id" value={employeeRecipientId} onChange={(event) => setEmployeeRecipientId(event.target.value)} required>{employeeRecipients.map((user) => <option key={user.id} value={user.id}>{user.full_name || user.email}</option>)}</select></label> : <label className="field"><span>{channel === "email" ? "Email" : "ID чата получателя"}</span><input name="recipient" value={recipientAddress} onChange={(event) => setRecipientAddress(event.target.value)} required placeholder={channel === "email" ? "client@example.com" : "ID чата получателя"} /></label>}
+          {audience === "employee" ? (
+            <label className="field">
+              <span>Сотрудник</span>
+              <select name="employee_recipient_id" value={employeeRecipient} onChange={(event) => setEmployeeRecipient(event.target.value)} required>
+                {!employeeRecipient && <option value="" disabled>Выберите сотрудника</option>}
+                {canNotifyDealAssignee && employeeRecipient && employeeRecipient !== dealAssigneeRecipient && !employeeRecipients.some((user) => user.id === employeeRecipient) && (
+                  <option value={employeeRecipient} disabled>Сотрудник недоступен</option>
+                )}
+                {canNotifyDealAssignee && <option value={dealAssigneeRecipient}>Ответственный по сделке</option>}
+                {employeeRecipients.map((user) => <option key={user.id} value={user.id}>{user.full_name || user.email}</option>)}
+              </select>
+            </label>
+          ) : <label className="field"><span>{channel === "email" ? "Email" : "ID чата получателя"}</span><input name="recipient" value={recipientAddress} onChange={(event) => setRecipientAddress(event.target.value)} required placeholder={channel === "email" ? "client@example.com" : "ID чата получателя"} /></label>}
           <label className="field"><span>Задержка, минут</span><input name="delay_minutes" type="number" min="0" max="525600" defaultValue={Math.floor((rule?.delay_seconds ?? 0) / 60)} /></label>
-          <label className="field"><span>Воронка</span><select name="pipeline_id" value={pipelineId} onChange={(event) => changePipelineFilter(event.target.value)}><option value="">Все воронки</option>{pipelines.map((pipeline) => <option key={pipeline.id} value={pipeline.id}>{pipeline.name}</option>)}</select></label>
-          <label className="field"><span>Этап</span><select name="stage_id" value={stageId} disabled={!selectedPipeline} onChange={(event) => setStageId(event.target.value)}><option value="">Все этапы</option>{selectedPipeline?.stages.map((stage) => <option key={stage.id} value={stage.id}>{stage.name}</option>)}</select></label>
+          <label className="field"><span>Воронка</span><select name="pipeline_id" value={pipelineId} onChange={(event) => changePipelineFilter(event.target.value)}>
+            <option value="">Все воронки</option>
+            {missingPipeline && <option value={pipelineId} disabled>Воронка недоступна</option>}
+            {pipelines.map((pipeline) => <option key={pipeline.id} value={pipeline.id}>{pipeline.name}</option>)}
+          </select></label>
+          <label className="field"><span>Этап</span><select name="stage_id" value={stageId} disabled={!selectedPipeline} onChange={(event) => setStageId(event.target.value)}>
+            <option value="">Все этапы</option>
+            {missingStage && <option value={stageId} disabled>Этап недоступен</option>}
+            {selectedPipeline?.stages.map((stage) => <option key={stage.id} value={stage.id}>{stage.name}</option>)}
+          </select></label>
         </div>
+        {canNotifyDealAssignee && employeeRecipient === dealAssigneeRecipient && (
+          <p className="settings-form-help">CRM выберет ответственного по сделке, к которой привязано сообщение. Если ответственного нет, уведомление не отправится.</p>
+        )}
+        {eventType === "deal.stage_changed" && <p className="settings-form-help">Выберите этап, на который переходит сделка, или оставьте все этапы.</p>}
         {clientRequiresReapproval ? <><label className="field"><span>Основание согласия</span><textarea name="consent_evidence" required rows={2} placeholder="Например: checkbox формы заказа, 28.08.2026" /></label><div className="settings-checks"><label><input name="consent_confirmed" type="checkbox" required /> Подтверждаю, что согласие клиента получено и зафиксировано</label></div></> : null}
         <label className="field"><span>Текст шаблона</span><textarea name="body" required rows={3} defaultValue={template?.body_template ?? defaultNotificationBodyTemplate} /></label>
-        <p className="settings-form-help">Для понятного push оставьте <code>{"{event_summary}"}</code>: он подставит описание выбранного события. Заголовок push показывает его название.</p>
+        <p className="settings-form-help">
+          Вместо <code>{defaultNotificationBodyTemplate}</code> CRM подставит краткое описание события.
+          {(channel === "push" || channel === "in_app") && " В PWA виден текст шаблона. Приложение Android показывает общее уведомление."}
+        </p>
         <div className="settings-checks"><label><input name="is_enabled" type="checkbox" checked={enabled} disabled={audience === "client"} onChange={(event) => setEnabled(event.target.checked)} /> Включить сразу</label></div>
-        <p className="settings-form-help">{audience === "employee" ? "Выбранный сотрудник получит внутреннее уведомление в Pulse CRM. Значение — конкретный пользователь, а не технический адрес." : clientRequiresReapproval ? "После изменения канала или получателя правило сохранится выключенным. Проверьте адрес и согласие, затем включите его в списке." : "Имя, текст и фильтры можно менять без отключения уже проверенного клиентского правила."}</p>
+        <p className="settings-form-help" aria-live="polite">
+          {audience === "employee" ? <>
+            {channel === "in_app_only" && "Уведомление появится только в колокольчике CRM."}
+            {channel === "in_app" && "Уведомление появится в колокольчике CRM и придёт на устройства с включёнными push-уведомлениями."}
+            {channel === "push" && "Push придёт только на устройства, где сотрудник включил уведомления в PWA или приложении Android."}
+            {" "}Сотруднику нужен доступ к карточке.
+          </> : clientRequiresReapproval ? "После изменения канала или получателя правило сохранится выключенным. Проверьте адрес и согласие, затем включите его в списке." : "Имя, текст и фильтры можно менять без отключения уже проверенного клиентского правила."}
+        </p>
         {contactsQuery.isError ? <p className="form-error" role="alert">Не удалось загрузить контакты для согласия.</p> : null}
-        {assignees.isError ? <p className="form-error" role="alert">Не удалось загрузить полный список сотрудников. Доступен только текущий пользователь.</p> : null}
+        {assignees.isError ? <p className="form-error" role="alert">Не удалось загрузить полный список сотрудников.</p> : null}
         {error ? <p className="form-error" role="alert">{error}</p> : null}
         <EditorActions saving={saving} onCancel={onCancel} submitLabel={editing ? "Сохранить правило" : "Создать правило"} />
       </form>
@@ -1489,7 +1692,6 @@ function StatusPill({ status }: { status: string }) {
 }
 
 function channelLabel(kind: ApiChannelKind): string { return { email: "IMAP/SMTP", telegram: "Telegram Bot API", max: "MAX Bot API" }[kind]; }
-function notificationChannelLabel(channel: ApiNotificationChannel): string { return { in_app: "в приложении", email: "email", telegram: "Telegram", max: "MAX" }[channel]; }
 function routeLabel(pipelineId: string | null, stageId: string | null, pipelines: Pipeline[]): string {
   const pipeline = pipelines.find((item) => item.id === pipelineId);
   const stage = pipeline?.stages.find((item) => item.id === stageId);
@@ -1523,7 +1725,7 @@ function errorMessage(reason: unknown, fallback: string): string {
   return fallback;
 }
 function credentialsExample(kind: ApiChannelKind): string {
-  const value = kind === "email" ? { smtp: { host: "smtp.example.com", port: 587, security: "starttls", username: "sales@example.com", password: "", from_address: "sales@example.com" }, imap: { host: "imap.example.com", port: 993, security: "ssl", username: "sales@example.com", password: "", mailbox: "INBOX" } } : kind === "telegram" ? { bot_token: "", webhook_secret: "" } : { access_token: "", webhook_secret: "" };
+  const value = kind === "email" ? { smtp: { host: "smtp.example.com", port: 587, security: "starttls", username: "sales@example.com", password: "", from_address: "sales@example.com" }, imap: { host: "imap.example.com", port: 993, security: "ssl", username: "sales@example.com", password: "", mailbox: "INBOX" } } : { bot_token: "", webhook_secret: "" };
   return JSON.stringify(value, null, 2);
 }
 function demoChannel(kind: ApiChannelKind, name: string, pipelineId: string, stageId: string, assigneeId: string | null): ApiChannelConnection { const now = new Date().toISOString(); return { id: crypto.randomUUID(), kind, name, status: "active", settings: {}, default_pipeline_id: pipelineId, default_stage_id: stageId, default_assignee_id: assigneeId, has_credentials: true, last_healthcheck_at: null, last_error: null, version: 1, created_at: now, updated_at: now }; }
@@ -1541,5 +1743,5 @@ function countSummary(counts: Record<string, number>): string { const total = Ob
 function importEntityLabel(entityType: string | null): string { return importEntities.find(([value]) => value === entityType)?.[1] ?? entityType ?? "Все сущности"; }
 function fieldTypeLabel(fieldType: ApiCustomFieldType): string { return { text: "Текст", number: "Число", date: "Дата", boolean: "Флаг", select: "Список" }[fieldType]; }
 
-const notificationEvents: [string, string][] = [["lead.created", "Новый лид"], ["deal.assigned", "Назначение сделки"], ["message.inbound.received", "Новое входящее сообщение"], ["task.due_soon", "Приближается срок задачи"], ["task.overdue", "Задача просрочена"], ["deal.inactive", "Нет активности в сделке"], ["purchase.due_soon", "Приближается следующая покупка"], ["deal.stage_changed", "Изменение этапа сделки"]];
+const notificationEvents: [string, string][] = [["lead.created", "Новый лид"], ["deal.created", "Создание сделки"], ["deal.assigned", "Назначение сделки"], [inboundMessageEvent, "Новое входящее сообщение"], ["task.due_soon", "Приближается срок задачи"], ["task.overdue", "Задача просрочена"], ["deal.inactive", "Нет активности в сделке"], ["purchase.due_soon", "Приближается следующая покупка"], ["deal.stage_changed", "Изменение этапа сделки"]];
 const importEntities: [string, string][] = [["all", "Все сущности по порядку"], ["pipelines", "1. Воронки"], ["stages", "2. Этапы"], ["users", "3. Пользователи"], ["custom_fields", "4. Пользовательские поля"], ["companies", "5. Компании"], ["contacts", "6. Контакты"], ["deals", "7. Сделки"], ["tasks", "8. Открытые задачи"], ["notes", "9. Обычные заметки"]];

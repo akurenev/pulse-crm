@@ -66,6 +66,12 @@ describe("service worker notification navigation", () => {
     expect(openWindow).toHaveBeenCalledWith("https://crm.example.test/");
   });
 
+  it.each(["/dialogs?topic=incoming-1", "/support?ticket=request-1"])("keeps a scoped MAX target %s", async (target) => {
+    const { handler, openWindow } = loadWorker();
+    await click(handler, target + "&ignored=true");
+    expect(openWindow).toHaveBeenCalledWith("https://crm.example.test" + target);
+  });
+
   it("opens a canonical task URL when no application window exists", async () => {
     const { handler, openWindow } = loadWorker();
     await click(handler, "/tasks?task=task_456&ignored=true");

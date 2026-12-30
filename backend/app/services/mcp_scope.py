@@ -130,6 +130,8 @@ def _live_company(workspace_id: uuid.UUID) -> sa.ColumnElement[bool]:
 
 
 def _last_message(workspace_id: uuid.UUID) -> sa.ScalarSelect[datetime]:
+    from app.integrations.topic_models import ConversationTopic as Topic
+
     return (
         sa.select(
             sa.func.max(sa.func.coalesce(Message.sent_at, Message.received_at, Message.created_at))
@@ -140,7 +142,20 @@ def _last_message(workspace_id: uuid.UUID) -> sa.ScalarSelect[datetime]:
             ChannelConnection.workspace_id == workspace_id,
             ChannelConnection.kind != ChannelKind.internal,
             Conversation.workspace_id == workspace_id,
-            Conversation.deal_id == Deal.id,
+            sa.or_(
+                sa.and_(Message.topic_id.is_(None), Conversation.deal_id == Deal.id),
+                sa.exists(
+                    sa.select(Topic.id)
+                    .where(
+                        Topic.id == Message.topic_id,
+                        Topic.workspace_id == workspace_id,
+                        Topic.kind == "sale",
+                        Topic.deal_id == Deal.id,
+                        Topic.archived.is_(False),
+                    )
+                    .correlate(Message, Deal)
+                ),
+            ),
             Message.workspace_id == workspace_id,
             Message.status.in_([MessageStatus.sent, MessageStatus.received]),
         )

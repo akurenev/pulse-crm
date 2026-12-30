@@ -96,6 +96,24 @@ class Workspace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     currency: Mapped[str] = mapped_column(sa.String(3), default="RUB", nullable=False)
 
 
+class AndroidRelease(Base):
+    """One APK per workspace. Removing it retains the signing pin and version floor."""
+
+    __tablename__ = "android_releases"
+
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        UUID_TYPE, sa.ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True
+    )
+    signer_sha256: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    version_code: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    version_name: Mapped[str] = mapped_column(sa.String(128), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    sha256: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    published_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    download_token: Mapped[str | None] = mapped_column(sa.String(43), unique=True)
+    apk: Mapped[bytes | None] = mapped_column(sa.LargeBinary, deferred=True)
+
+
 class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "users"
 

@@ -2,7 +2,7 @@ import { lazy, Suspense, type ReactNode } from "react";
 import { Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
 
 import { PwaInstallPrompt } from "./components/PwaInstallPrompt";
-import { AppShell } from "./components/layout/AppShell";
+import { AppShell, MorePage } from "./components/layout/AppShell";
 import { DealsPage } from "./features/deals/DealsPage";
 import { normalizeInternalAppPath } from "./lib/deep-links";
 import { useAuth } from "./state/auth-store";
@@ -11,6 +11,8 @@ const DashboardPage = lazy(() => import("./pages/DashboardPage"));
 const ContactsPage = lazy(() => import("./pages/ContactsPage"));
 const TasksPage = lazy(() => import("./pages/TasksPage"));
 const MailPage = lazy(() => import("./pages/MailPage"));
+const DialogsPage = lazy(() => import("./features/max/DialogsPage"));
+const SupportPage = lazy(() => import("./features/max/SupportPage"));
 const ActivityPage = lazy(() => import("./pages/ActivityPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 const LoginPage = lazy(() => import("./pages/LoginPage"));
@@ -36,6 +38,9 @@ export default function App() {
               <Route path="contacts" element={<ContactsPage />} />
               <Route path="tasks" element={<TasksPage />} />
               <Route path="mail" element={<MailPage />} />
+              <Route path="more" element={<MorePage />} />
+              <Route path="dialogs" element={<DialogsPage />} />
+              <Route path="support" element={<SupportPage />} />
               <Route path="activity" element={<ActivityPage />} />
               <Route path="settings" element={<AdminOnly><SettingsPage /></AdminOnly>} />
             </Route>

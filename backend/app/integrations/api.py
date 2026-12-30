@@ -183,7 +183,36 @@ async def retry_message(
     message_id: uuid.UUID,
     context: CurrentMutationUser,
     db: AsyncSession = Depends(get_session),
+    confirm_unknown: bool = False,
 ) -> MessageRead:
+    from app.integrations.topic_api import locked_origin
+    from app.integrations.topics import can_deliver, notify_topic
+
+    topic_id = await db.scalar(
+        sa.select(Message.topic_id).where(
+            Message.id == message_id,
+            Message.workspace_id == context.workspace_id,
+            Message.direction == MessageDirection.outbound,
+        )
+    )
+    if topic_id:
+        topic, _, channel = await locked_origin(db, context, topic_id)
+        outgoing = await db.scalar(
+            sa.select(Message)
+            .where(Message.id == message_id, Message.topic_id == topic.id)
+            .with_for_update()
+        )
+        if not outgoing or outgoing.metadata_json.get("bot"):
+            raise HTTPException(404, "Сообщение не найдено")
+        if outgoing.status != MessageStatus.failed and not (
+            outgoing.status == MessageStatus.unknown and confirm_unknown
+        ):
+            raise HTTPException(409, "Требуется проверка статуса отправки")
+        outgoing.metadata_json = {**outgoing.metadata_json, "actor_id": str(context.user_id)}
+        if not await can_deliver(db, outgoing):
+            raise HTTPException(409, "Отправка недоступна")
+        await notify_topic(db, topic.id)
+        return await _retry(db, outgoing, channel)
     own_deal = sa.exists(
         sa.select(Deal.id).where(
             Deal.id == Conversation.deal_id,
@@ -201,6 +230,7 @@ async def retry_message(
             .join(ChannelConnection, ChannelConnection.id == Conversation.channel_connection_id)
             .where(
                 Message.id == message_id,
+                Message.topic_id.is_(None),
                 Message.workspace_id == context.workspace_id,
                 Message.direction == MessageDirection.outbound,
                 ChannelConnection.workspace_id == context.workspace_id,
@@ -229,13 +259,17 @@ async def retry_message(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="message not found")
     if message.status is not MessageStatus.failed:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="message is not failed")
+    return await _retry(db, message, connection)
+
+
+async def _retry(db: AsyncSession, message: Message, connection: ChannelConnection) -> MessageRead:
     message.status = MessageStatus.queued
     message.failed_at = None
     message.last_error = None
     job = await db.scalar(
         sa.select(BackgroundJob).where(
             BackgroundJob.dedupe_key == f"message:{message.id}:send",
-            BackgroundJob.workspace_id == context.workspace_id,
+            BackgroundJob.workspace_id == message.workspace_id,
         )
     )
     if job is not None:

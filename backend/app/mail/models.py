@@ -19,6 +19,14 @@ class MailAccount(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
         sa.Index("ix_mail_accounts_owner", "workspace_id", "owner_id", "created_at"),
         sa.Index("ix_mail_accounts_status", "status", "last_synced_at"),
+        sa.Index(
+            "uq_mail_accounts_default",
+            "workspace_id",
+            "owner_id",
+            unique=True,
+            postgresql_where=sa.text("is_default"),
+            sqlite_where=sa.text("is_default"),
+        ),
     )
 
     workspace_id: Mapped[uuid.UUID] = mapped_column(
@@ -37,6 +45,10 @@ class MailAccount(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     smtp_port: Mapped[int] = mapped_column(sa.Integer, default=587, nullable=False)
     smtp_security: Mapped[str] = mapped_column(sa.String(16), default="starttls", nullable=False)
     status: Mapped[str] = mapped_column(sa.String(16), default="active", nullable=False)
+    sort_order: Mapped[int | None] = mapped_column(sa.Integer)
+    is_default: Mapped[bool] = mapped_column(
+        sa.Boolean, default=False, server_default=sa.false(), nullable=False
+    )
     sync_days: Mapped[int] = mapped_column(sa.Integer, default=30, nullable=False)
     encrypted_credentials: Mapped[bytes | None] = mapped_column(sa.LargeBinary)
     credentials_key_id: Mapped[str | None] = mapped_column(sa.String(100))

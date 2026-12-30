@@ -1,0 +1,16 @@
+.gradle/
+.kotlin/
+local.properties
+signing.properties
+keystore.properties
+key.properties
+*.jks
+*.keystore
+*.p12
+*.pass
+android-signing/
+*.apk
+*.aab
+.cxx/
+captures/
+app/release/

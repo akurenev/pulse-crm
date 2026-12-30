@@ -8,19 +8,22 @@ import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from email.utils import make_msgid
+from itertools import batched
 from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.db import SessionLocal
 from app.integrations.models import Attachment
 from app.integrations.s3 import AttachmentStorage, AttachmentValidationError, StoredObject
-from app.integrations.secrets import SecretCipher
+from app.integrations.secrets import SecretCipher, SecretCipherError
 from app.integrations.web_push import enqueue_personal_mail_push_delivery
+from app.mail.diagnostics import MailProblem
 from app.mail.mime import ParsedAttachment, build_mail, parse_mail, parsed_values
 from app.mail.models import MailAccount, MailAttachment, MailFolder, MailMessage
-from app.mail.service import decrypt_credentials
+from app.mail.service import decrypt_credentials, update_sync_status
 from app.mail.transport import (
     MAX_OUTBOUND_BYTES,
     MailDeliveryUncertain,
@@ -236,7 +239,9 @@ class MailRuntime:
         )
         return allowed is not None
 
-    async def _error(self, original: MailAccount, message: str) -> None:
+    async def _error(
+        self, original: MailAccount, problem: MailProblem, folder_id: uuid.UUID | None
+    ) -> None:
         async with self.session_factory() as db, db.begin():
             account = await db.get(MailAccount, original.id, with_for_update=True)
             if (
@@ -246,8 +251,17 @@ class MailRuntime:
                 and account.encrypted_credentials == original.encrypted_credentials
                 and await self._active_owner(db, account)
             ):
+                if folder_id is not None:
+                    folder = await db.scalar(
+                        sa.select(MailFolder)
+                        .where(MailFolder.id == folder_id, MailFolder.account_id == account.id)
+                        .with_for_update()
+                    )
+                    if folder is None:
+                        return
+                    folder.sync_state = {**folder.sync_state, "sync_problem": problem.name}
                 account.status = "degraded"
-                account.last_error = message
+                account.last_error = problem.value
 
     async def sync(self, job: ClaimedJob) -> None:
         account_id = _id(job.payload, "account_id")
@@ -256,19 +270,37 @@ class MailRuntime:
                 account = await self._account(db, account_id, job)
                 if account is None:
                     return
-                credentials = decrypt_credentials(account, self.cipher)
             try:
+                credentials = decrypt_credentials(account, self.cipher)
                 if job.payload.get("folder_id"):
                     await self._sync_folder(account, credentials, job)
                 else:
-                    await self._discover(account, credentials)
-            except (MailTransportError, ValueError):
-                await self._error(
-                    account, "Не удалось синхронизировать почту. Проверьте подключение."
-                )
-                raise MailTransportError("Mailbox synchronization failed") from None
+                    await self._discover(
+                        account,
+                        credentials,
+                        manual_job_id=str(job.id) if job.payload.get("manual") else None,
+                    )
+            except (MailTransportError, ValueError, SecretCipherError) as exc:
+                if isinstance(exc, MailTransportError):
+                    problem = exc.problem
+                elif isinstance(exc, SecretCipherError):
+                    problem = MailProblem.CREDENTIALS
+                else:
+                    problem = MailProblem.CONTENT
+                folder_id = _id(job.payload, "folder_id") if job.payload.get("folder_id") else None
+                await self._error(account, problem, folder_id)
+                scope = "folder" if folder_id else "list"
+                raise MailTransportError(
+                    f"Mailbox synchronization failed [{scope}/{problem.name}]", problem
+                ) from None
 
-    async def _discover(self, account: MailAccount, credentials: dict[str, str]) -> None:
+    async def _discover(
+        self,
+        account: MailAccount,
+        credentials: dict[str, str],
+        *,
+        manual_job_id: str | None = None,
+    ) -> None:
         remote = await self.transport.folders(account, credentials)
         now = datetime.now(UTC)
         bucket = now.strftime("%Y%m%d%H%M")
@@ -338,16 +370,21 @@ class MailRuntime:
                     else:
                         folder.display_name = info.display_name
                         folder.kind = info.kind
+                    payload = {"account_id": str(account.id), "folder_id": str(folder.id)}
+                    folder_key = f"mail-folder:{folder.id}:{bucket}"
+                    if manual_job_id:
+                        # A completed scheduled scan must not consume a later manual refresh.
+                        payload["manual_job_id"] = manual_job_id
+                        folder_key = f"mail-manual-folder:{folder.id}:{manual_job_id}"
                     await _enqueue(
                         db,
                         JOB_MAIL_SYNC,
-                        {"account_id": str(account.id), "folder_id": str(folder.id)},
+                        payload,
                         workspace_id=account.workspace_id,
-                        dedupe_key=f"mail-folder:{folder.id}:{bucket}",
+                        dedupe_key=folder_key,
                     )
-                current.last_synced_at = now
-                current.last_error = None
-                current.status = "active"
+                await db.flush()
+                await update_sync_status(db, current)
 
         finally:
             await self._cleanup_objects(account.workspace_id, cleanup_keys)
@@ -368,22 +405,18 @@ class MailRuntime:
             )
             if folder is None or folder.name.startswith("__"):
                 return
-            cached = list(
-                (
-                    await db.scalars(
-                        sa.select(MailMessage)
-                        .where(
-                            MailMessage.folder_id == folder.id,
-                            MailMessage.imap_uid.is_not(None),
-                        )
-                        .order_by(MailMessage.imap_uid)
-                    )
-                ).all()
+            cached = await db.scalars(
+                sa.select(MailMessage.imap_uid)
+                .where(
+                    MailMessage.folder_id == folder.id,
+                    MailMessage.imap_uid.is_not(None),
+                )
+                .order_by(MailMessage.imap_uid)
             )
             old_validity, old_cursor = folder.uidvalidity, folder.last_uid
             offset = int(folder.sync_state.get("flags_offset", 0))
-            known = [message.imap_uid for message in cached if message.imap_uid is not None]
-            portion = tuple(known[offset : offset + 100])
+            deferred = frozenset[int](folder.sync_state.get("deferred_uids", []))
+            known = tuple(uid for uid in cached if uid is not None)
         snapshot = await self.transport.sync_folder(
             account,
             credentials,
@@ -391,7 +424,9 @@ class MailRuntime:
             uidvalidity=old_validity,
             last_uid=old_cursor,
             sync_days=account.sync_days,
-            known_uids=portion,
+            known_uids=known,
+            flags_offset=offset,
+            deferred_uids=deferred,
         )
         parsed_messages = [(item, parse_mail(item.raw)) for item in snapshot.messages]
         stored: dict[int, list[StoredObject]] = {}
@@ -435,6 +470,8 @@ class MailRuntime:
                     old_cursor,
                 ):
                     return
+                if frozenset(current_folder.sync_state.get("deferred_uids", [])) != deferred:
+                    return
                 # A new UIDVALIDITY invalidates every old UID, even when the numbers
                 # happen to coincide. CRM deal notes already contain independent snapshots.
                 validity_changed = old_validity is not None and old_validity != snapshot.uidvalidity
@@ -459,9 +496,17 @@ class MailRuntime:
                 messages = list(
                     (
                         await db.scalars(
-                            sa.select(MailMessage).where(
-                                MailMessage.folder_id == folder_id,
+                            sa.select(MailMessage)
+                            .options(
+                                load_only(
+                                    MailMessage.imap_uid,
+                                    MailMessage.imap_uidvalidity,
+                                    MailMessage.metadata_json,
+                                    MailMessage.is_read,
+                                    MailMessage.is_starred,
+                                )
                             )
+                            .where(MailMessage.folder_id == folder_id)
                         )
                     ).all()
                 )
@@ -470,16 +515,44 @@ class MailRuntime:
                     for message in messages
                     if message.imap_uidvalidity == snapshot.uidvalidity
                 }
+                stale: list[uuid.UUID] = []
                 for message in messages:
                     if message.imap_uid is None or message.metadata_json.get("pending_action"):
                         continue
                     if validity_changed or message.imap_uid not in snapshot.existing_uids:
-                        await self._remove_cache_message(db, message, cleanup_keys)
+                        stale.append(message.id)
                         continue
                     flags = snapshot.flags.get(message.imap_uid)
                     if flags is not None:
                         message.is_read = r"\Seen" in flags
                         message.is_starred = r"\Flagged" in flags
+                # A bulk move in another client can remove thousands of UIDs.
+                # Lock only the stale rows and recheck concurrent edits before
+                # deleting any local attachment references.
+                for batch in batched(stale, 500, strict=False):
+                    expired = (
+                        await db.scalars(
+                            sa.select(MailMessage.id)
+                            .where(
+                                MailMessage.id.in_(batch),
+                                MailMessage.folder_id == folder_id,
+                                MailMessage.imap_uid.is_not(None),
+                                MailMessage.metadata_json["pending_action"]["source_folder_id"]
+                                .as_string()
+                                .is_(None),
+                            )
+                            .with_for_update()
+                        )
+                    ).all()
+                    if expired:
+                        cleanup_keys.extend(
+                            await db.scalars(
+                                sa.delete(MailAttachment)
+                                .where(MailAttachment.message_id.in_(expired))
+                                .returning(MailAttachment.object_key)
+                            )
+                        )
+                        await db.execute(sa.delete(MailMessage).where(MailMessage.id.in_(expired)))
                 await db.flush()
                 for item, parsed in parsed_messages:
                     existing = by_uid.get(item.uid)
@@ -488,6 +561,7 @@ class MailRuntime:
                         and old_validity == snapshot.uidvalidity
                         and old_cursor > 0
                         and item.uid > old_cursor
+                        and item.uid not in deferred
                     )
                     if existing is None and parsed.internet_message_id:
                         # Reuse our sent draft when it appears on IMAP; copies in
@@ -568,22 +642,32 @@ class MailRuntime:
                 current_folder.uidvalidity = snapshot.uidvalidity
                 current_folder.last_uid = snapshot.last_uid
                 current_folder.sync_state = {
+                    **{k: v for k, v in current_folder.sync_state.items() if k != "sync_problem"},
                     "flags_offset": offset + 100 if offset + 100 < len(known) else 0,
                     "has_more": snapshot.has_more,
+                    "deferred_uids": sorted(snapshot.deferred_uids),
                 }
                 await db.flush()
                 await self._counts(db, folder_id)
                 if current_account.status in {"active", "degraded"}:
                     current_account.last_synced_at = datetime.now(UTC)
-                    current_account.status = "active"
-                    current_account.last_error = None
+                    await update_sync_status(db, current_account)
                 if snapshot.has_more:
+                    # Restores below the cursor can span several pages without
+                    # changing last_uid. A retry of this job must still deduplicate.
+                    page = f"mail-page:{folder_id}:{snapshot.uidvalidity}:{snapshot.last_uid}"
+                    if old_cursor == snapshot.last_uid and deferred != snapshot.deferred_uids:
+                        page += f":{job.id}"
+                    payload = {"account_id": str(account.id), "folder_id": str(folder_id)}
+                    if manual_job_id := job.payload.get("manual_job_id"):
+                        payload["manual_job_id"] = str(manual_job_id)
+                        page += f":manual:{manual_job_id}"
                     await _enqueue(
                         db,
                         JOB_MAIL_SYNC,
-                        {"account_id": str(account.id), "folder_id": str(folder_id)},
+                        payload,
                         workspace_id=account.workspace_id,
-                        dedupe_key=f"mail-page:{folder_id}:{snapshot.uidvalidity}:{snapshot.last_uid}",
+                        dedupe_key=page,
                     )
 
         finally:

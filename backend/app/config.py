@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from email_validator import EmailNotValidError, validate_email
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -58,12 +58,18 @@ class Settings(BaseSettings):
     static_dir: Path = Path("/app/backend/static")
     integration_encryption_key: str | None = None
     integration_encryption_key_id: str = "primary"
+    max_media_hosts: list[str] = Field(default_factory=list)
+    tinyasr_dir: Path = Path("/opt/tinyasr")
     mail_allowed_hosts: list[str] = Field(
         default_factory=lambda: ["imap.majordomo.ru", "smtp.majordomo.ru"]
     )
     web_push_vapid_public_key: str | None = None
     web_push_vapid_private_key: str | None = None
     web_push_vapid_subject: str | None = None
+    fcm_client_file: Path | None = Field(default=None, repr=False)
+    fcm_credentials_file: Path | None = Field(default=None, repr=False)
+    fcm_client_b64: SecretStr | None = Field(default=None, repr=False, exclude=True)
+    fcm_credentials_b64: SecretStr | None = Field(default=None, repr=False, exclude=True)
     s3_endpoint_url: str | None = None
     s3_region: str = "ru-1"
     s3_bucket: str | None = None

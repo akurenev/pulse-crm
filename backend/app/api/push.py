@@ -9,25 +9,32 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
+import sqlalchemy as sa
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.private import PrivateValidationRoute
 from app.config import Settings
 from app.db import get_session
+from app.integrations.android_push import AndroidPushSender, FirebaseClient
+from app.integrations.android_subscriptions import register_android_device, remove_android_device
+from app.integrations.models import AndroidPushSubscription, WebPushSubscription
 from app.integrations.secrets import SecretCipher
 from app.integrations.web_push import (
+    MAX_ACTIVE_SUBSCRIPTIONS_PER_USER,
     TEST_PUSH_BODY,
     TEST_PUSH_SUBJECT,
     delete_subscription,
+    endpoint_hash,
     enqueue_web_push_delivery,
-    has_active_subscription,
     register_subscription,
 )
-from app.security import CurrentMutationUser, CurrentUser, SettingsDependency
+from app.models import Session
+from app.security import CurrentMutationUser, CurrentUser, SettingsDependency, digest_token
 
-router = APIRouter(prefix="/push", tags=["push"])
+router = APIRouter(prefix="/push", tags=["push"], route_class=PrivateValidationRoute)
 
 PUSH_PROVIDER_HOSTS = frozenset(
     {
@@ -78,12 +85,12 @@ class PushSubscriptionWrite(BaseModel):
     @classmethod
     def validate_endpoint(cls, value: str) -> str:
         endpoint = value.strip()
-        parsed = urlsplit(endpoint)
         try:
+            parsed = urlsplit(endpoint)
             port = parsed.port
             host = (parsed.hostname or "").encode("idna").decode("ascii").lower().rstrip(".")
-        except (UnicodeError, ValueError) as exc:
-            raise ValueError("push endpoint is invalid") from exc
+        except (UnicodeError, ValueError):
+            raise ValueError("push endpoint is invalid") from None
         if (
             parsed.scheme != "https"
             or not host
@@ -94,8 +101,7 @@ class PushSubscriptionWrite(BaseModel):
         ):
             raise ValueError("push endpoint must be an HTTPS URL without credentials")
         if host not in PUSH_PROVIDER_HOSTS and not any(
-            host.endswith(suffix) and host != suffix[1:]
-            for suffix in PUSH_PROVIDER_HOST_SUFFIXES
+            host.endswith(suffix) and host != suffix[1:] for suffix in PUSH_PROVIDER_HOST_SUFFIXES
         ):
             raise ValueError("push endpoint host is not an approved Web Push provider")
         return endpoint
@@ -112,7 +118,7 @@ class PushSubscriptionWrite(BaseModel):
 
 
 class PushSubscriptionDelete(BaseModel):
-    endpoint: str = Field(min_length=1, max_length=4_096)
+    endpoint: str = Field(min_length=1, max_length=4_096, repr=False)
 
     @field_validator("endpoint")
     @classmethod
@@ -138,24 +144,34 @@ def _decode_base64url(value: str, *, field: str) -> bytes:
         raise ValueError(f"{field} must be valid base64url") from exc
 
 
-def _is_enabled(settings: Settings, request: Request) -> bool:
+def _runtime_ready(settings: Settings, request: Request, sender: str) -> bool:
     runtime = getattr(request.app.state, "integration_runtime", None)
     handlers = getattr(runtime, "handlers", None)
     supervisor = getattr(runtime, "supervisor", None)
     scheduler = getattr(runtime, "scheduler", None)
     return bool(
         runtime is not None
-        and settings.web_push_enabled
         and settings.job_runner_enabled
         and isinstance(
             getattr(request.app.state, "integration_secret_cipher", None),
             SecretCipher,
         )
-        and getattr(handlers, "web_push_sender", None) is not None
+        and getattr(handlers, sender, None) is not None
         and getattr(supervisor, "running", False)
         and getattr(scheduler, "running", False)
         and runtime.is_healthy(max_age_seconds=settings.job_runner_heartbeat_timeout_seconds)
     )
+
+
+def _is_enabled(settings: Settings, request: Request) -> bool:
+    return settings.web_push_enabled and _runtime_ready(settings, request, "web_push_sender")
+
+
+def _firebase(settings: Settings, request: Request) -> FirebaseClient | None:
+    if not _runtime_ready(settings, request, "android_push_sender"):
+        return None
+    sender = request.app.state.integration_runtime.handlers.android_push_sender
+    return sender.firebase if isinstance(sender, AndroidPushSender) else None
 
 
 def _require_enabled(settings: Settings, request: Request) -> None:
@@ -238,6 +254,154 @@ async def remove_push_subscription(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+class AndroidPushConfig(BaseModel):
+    enabled: bool
+    firebase: FirebaseClient | None
+
+
+class AndroidBinding(BaseModel):
+    binding: str = Field(pattern=r"^[a-fA-F0-9]{32}$", repr=False)
+
+
+class AndroidRegistration(AndroidBinding):
+    token: str = Field(min_length=16, max_length=4096, pattern=r"^[a-zA-Z0-9_:.-]+$", repr=False)
+
+
+class MailSubjectPreference(BaseModel):
+    show_mail_subject: bool
+
+
+class MailSubjectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    # A missing field reads the preference. Explicit false always opts out.
+    show_mail_subject: bool = False
+
+
+class WebMailSubjectRequest(PushSubscriptionDelete, MailSubjectRequest):
+    pass
+
+
+class AndroidMailSubjectRequest(AndroidBinding, MailSubjectRequest):
+    pass
+
+
+async def _mail_subject(
+    db: AsyncSession,
+    response: Response,
+    payload: MailSubjectRequest,
+    model: type[WebPushSubscription] | type[AndroidPushSubscription],
+    scope: sa.ColumnElement[bool],
+) -> MailSubjectPreference:
+    # Keep the owner, subscription identity and activity checks in the UPDATE
+    # itself, so a concurrent re-registration cannot transfer an opt-in.
+    if "show_mail_subject" in payload.model_fields_set:
+        value = await db.scalar(
+            sa.update(model)
+            .where(scope)
+            .values(show_mail_subject=payload.show_mail_subject)
+            .returning(model.show_mail_subject)
+        )
+        await db.commit()
+    else:
+        value = await db.scalar(sa.select(model.show_mail_subject).where(scope))
+    if value is None:
+        raise HTTPException(404, detail={"code": "push_subscription_missing"})
+    response.headers["Cache-Control"] = "private, no-store"
+    return MailSubjectPreference(show_mail_subject=value)
+
+
+@router.post("/subscriptions/mail-subject")
+async def web_mail_subject(
+    payload: WebMailSubjectRequest,
+    response: Response,
+    context: CurrentMutationUser,
+    db: AsyncSession = Depends(get_session),
+) -> MailSubjectPreference:
+    subscription = WebPushSubscription
+    scope = sa.and_(
+        subscription.workspace_id == context.workspace_id,
+        subscription.user_id == context.user_id,
+        subscription.endpoint_hash == endpoint_hash(payload.endpoint),
+        subscription.is_active.is_(True),
+        subscription.disabled_at.is_(None),
+        sa.or_(
+            subscription.expiration_time.is_(None),
+            subscription.expiration_time > datetime.now(UTC),
+        ),
+    )
+    return await _mail_subject(db, response, payload, subscription, scope)
+
+
+@router.post("/android/subscriptions/mail-subject")
+async def android_mail_subject(
+    payload: AndroidMailSubjectRequest,
+    response: Response,
+    context: CurrentMutationUser,
+    db: AsyncSession = Depends(get_session),
+) -> MailSubjectPreference:
+    current = sa.select(Session.id).where(
+        Session.id == context.session.id,
+        Session.workspace_id == context.workspace_id,
+        Session.user_id == context.user_id,
+        Session.revoked_at.is_(None),
+        Session.expires_at > datetime.now(UTC),
+    )
+    scope = sa.and_(
+        AndroidPushSubscription.session_id.in_(current),
+        AndroidPushSubscription.binding_hash == digest_token(payload.binding),
+    )
+    return await _mail_subject(db, response, payload, AndroidPushSubscription, scope)
+
+
+@router.get("/android/config")
+async def android_config(
+    request: Request,
+    response: Response,
+    _context: CurrentUser,
+    settings: SettingsDependency,
+) -> AndroidPushConfig:
+    response.headers["Cache-Control"] = "private, no-store"
+    firebase = _firebase(settings, request)
+    return AndroidPushConfig(enabled=firebase is not None, firebase=firebase)
+
+
+@router.post("/android/subscriptions", status_code=status.HTTP_204_NO_CONTENT)
+async def register_android_subscription(
+    payload: AndroidRegistration,
+    request: Request,
+    context: CurrentMutationUser,
+    settings: SettingsDependency,
+    db: AsyncSession = Depends(get_session),
+) -> Response:
+    if _firebase(settings, request) is None:
+        raise HTTPException(503, detail={"code": "android_push_disabled"})
+    try:
+        await register_android_device(
+            db,
+            context.session,
+            _cipher(request),
+            token=payload.token,
+            binding=payload.binding,
+            limit=MAX_ACTIVE_SUBSCRIPTIONS_PER_USER,
+        )
+    except ValueError:
+        raise HTTPException(401, detail="Session expired") from None
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.delete("/android/subscriptions", status_code=status.HTTP_204_NO_CONTENT)
+async def unregister_android_subscription(
+    payload: AndroidBinding,
+    context: CurrentMutationUser,
+    db: AsyncSession = Depends(get_session),
+) -> Response:
+    await remove_android_device(db, context.session, payload.binding)
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.post(
     "/test",
     response_model=PushTestQueued,
@@ -249,19 +413,10 @@ async def queue_test_push(
     settings: SettingsDependency,
     db: AsyncSession = Depends(get_session),
 ) -> PushTestQueued:
-    _require_enabled(settings, request)
-    if not await has_active_subscription(
-        db,
-        workspace_id=context.workspace_id,
-        user_id=context.user_id,
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "web_push_subscription_missing",
-                "message": "No active Web Push subscription",
-            },
-        )
+    browser = _is_enabled(settings, request)
+    android = _firebase(settings, request) is not None
+    if not browser and not android:
+        _require_enabled(settings, request)
     now = datetime.now(UTC)
     cooldown_seconds = 60
     bucket = int(now.timestamp()) // cooldown_seconds
@@ -271,12 +426,19 @@ async def queue_test_push(
         user_id=context.user_id,
         subject=TEST_PUSH_SUBJECT,
         body=TEST_PUSH_BODY,
-        dedupe_key=(
-            f"web-push:test:{context.workspace_id}:{context.user_id}:"
-            f"{bucket}"
-        ),
+        dedupe_key=(f"web-push:test:{context.workspace_id}:{context.user_id}:{bucket}"),
         scheduled_at=now,
+        browser_enabled=browser,
+        android_enabled=android,
     )
+    if queued is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "web_push_subscription_missing",
+                "message": "No active Web Push subscription",
+            },
+        )
     if not queued.created:
         await db.rollback()
         retry_after = max(

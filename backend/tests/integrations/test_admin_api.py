@@ -520,15 +520,16 @@ async def test_notification_template_and_rule_crud_enforces_catalog_and_consent(
 
 
 @pytest.mark.asyncio
-async def test_employee_notification_rules_require_verified_active_in_app_recipient(
-    admin_client: httpx.AsyncClient, admin_seed: AdminSeed
+@pytest.mark.parametrize("channel", ["in_app", "in_app_only", "push"])
+async def test_employee_notification_rules_require_verified_active_recipient(
+    admin_client: httpx.AsyncClient, admin_seed: AdminSeed, channel: str
 ) -> None:
     template_response = await admin_client.post(
         f"{API_ROOT}/notification-templates",
         headers=auth(admin_seed.admin_token),
         json={
-            "name": "Verified member in app",
-            "channel": "in_app",
+            "name": "Verified member",
+            "channel": channel,
             "body_template": "Откройте сделку {deal_id}",
         },
     )
@@ -539,11 +540,18 @@ async def test_employee_notification_rules_require_verified_active_in_app_recipi
         "name": "Verified member rule",
         "event_type": "lead.created",
         "audience": "employee",
-        "channel": "in_app",
+        "channel": channel,
         "recipients": [
             {"address": admin_seed.admin_id, "recipient_id": admin_seed.admin_id}
         ],
     }
+
+    client_rule = await admin_client.post(
+        f"{API_ROOT}/notification-rules",
+        headers=auth(admin_seed.admin_token),
+        json={**base_payload, "audience": "client"},
+    )
+    assert client_rule.status_code == 422
 
     mismatched_address = await admin_client.post(
         f"{API_ROOT}/notification-rules",
@@ -609,6 +617,13 @@ async def test_employee_notification_rules_require_verified_active_in_app_recipi
         json=base_payload,
     )
     assert created.status_code == 201
+    assert created.json()["channel"] == channel
+    rejected_client_update = await admin_client.patch(
+        f"{API_ROOT}/notification-rules/{created.json()['id']}",
+        headers=auth(admin_seed.admin_token),
+        json={"expected_version": 1, "audience": "client"},
+    )
+    assert rejected_client_update.status_code == 422
     rejected_update = await admin_client.patch(
         f"{API_ROOT}/notification-rules/{created.json()['id']}",
         headers=auth(admin_seed.admin_token),
@@ -616,6 +631,18 @@ async def test_employee_notification_rules_require_verified_active_in_app_recipi
     )
     assert rejected_update.status_code == 422
     assert "only the in-app channel" in rejected_update.text
+    updated = await admin_client.patch(
+        f"{API_ROOT}/notification-rules/{created.json()['id']}",
+        headers=auth(admin_seed.admin_token),
+        json={
+            "expected_version": 1,
+            "event_type": "deal.created",
+            "pipeline_id": admin_seed.pipeline_id,
+            "stage_id": admin_seed.stage_id,
+        },
+    )
+    assert updated.status_code == 200
+    assert updated.json()["stage_id"] == admin_seed.stage_id
 
 
 @pytest.mark.asyncio
@@ -777,3 +804,52 @@ async def test_import_report_download_is_admin_and_workspace_scoped(
         assert audit is not None
         assert audit.actor_id == uuid.UUID(admin_seed.owner_id)
         assert audit.payload == {"expires_in": 300}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["in_app", "in_app_only", "push"])
+async def test_deal_assignee_rule_contract(
+    admin_client: httpx.AsyncClient, admin_seed: AdminSeed, channel: str
+) -> None:
+    headers = auth(admin_seed.admin_token)
+    template = await admin_client.post(
+        f"{API_ROOT}/notification-templates",
+        headers=headers,
+        json={"name": "Входящие", "channel": channel, "body_template": "Новое сообщение"},
+    )
+    assert template.status_code == 201
+    url = f"{API_ROOT}/notification-rules"
+    dynamic = {"kind": "deal_assignee"}
+    static = {"address": admin_seed.owner_id, "recipient_id": admin_seed.owner_id}
+    rule = {
+        "template_id": template.json()["id"],
+        "name": "Ответственный по сделке",
+        "event_type": "message.inbound.received",
+        "audience": "employee",
+        "channel": channel,
+        "recipients": [dynamic],
+    }
+    for invalid in (
+        {"audience": "client", "channel": "email"},
+        {"channel": "max"},
+        {"event_type": "deal.created"},
+        {"recipients": [dynamic, dynamic]},
+        {"recipients": [static, dynamic]},
+        {"recipients": [{**dynamic, **static}]},
+        {"recipients": [{**dynamic, "contact_id": admin_seed.admin_id}]},
+    ):
+        rejected = await admin_client.post(url, headers=headers, json={**rule, **invalid})
+        assert rejected.status_code == 422
+    created = await admin_client.post(url, headers=headers, json=rule)
+    assert created.status_code == 201
+    assert created.json()["recipients"] == [dynamic]
+    path = f"{url}/{created.json()['id']}"
+    for patch in ({"event_type": "task.overdue"}, {"recipients": [dynamic, static]}):
+        result = await admin_client.patch(
+            path, headers=headers, json={"expected_version": 1, **patch}
+        )
+        assert result.status_code == 422
+    result = await admin_client.patch(
+        path, headers=headers, json={"expected_version": 1, "is_enabled": True}
+    )
+    assert result.status_code == 200 and result.json()["recipients"] == [dynamic]

@@ -27,9 +27,12 @@ from app.integrations.web_push import (
     _NoRedirectSession,
     build_web_push_payload,
     endpoint_hash,
+    enqueue_personal_mail_push_delivery,
+    mail_subject_for_push,
     mirror_delivered_in_app_notification,
     register_subscription,
 )
+from app.mail.models import MailAccount, MailFolder, MailMessage
 from app.models import DeliveryStatus, User, Workspace
 
 FIXED_NOW = datetime(2026, 8, 30, 12, tzinfo=UTC)
@@ -39,6 +42,90 @@ class ProviderFailure(Exception):
     def __init__(self, status_code: int, secret_message: str) -> None:
         super().__init__(secret_message)
         self.response = SimpleNamespace(status=status_code)
+
+
+@pytest.mark.asyncio
+async def test_subject_is_resolved_per_device_and_only_for_a_current_inbox_message(
+    db: AsyncSession, integration_domain: dict[str, Any]
+) -> None:
+    workspace, user = integration_domain["workspace"], integration_domain["user"]
+    cipher = SecretCipher(key=b"e" * 32, key_id="test")
+    endpoints = ["https://push.example.com/phone", "https://push.example.com/desktop"]
+    for endpoint in endpoints:
+        await register_subscription(
+            db,
+            cipher=cipher,
+            workspace_id=workspace.id,
+            user_id=user.id,
+            endpoint=endpoint,
+            expiration_time=None,
+            p256dh="test",
+            auth="test",
+        )
+    account = MailAccount(
+        workspace_id=workspace.id, owner_id=user.id, email="inbox@example.com",
+        username="inbox@example.com", imap_host="imap.example.com", smtp_host="smtp.example.com",
+    )
+    db.add(account)
+    await db.flush()
+    folder = MailFolder(
+        workspace_id=workspace.id, account_id=account.id, kind="inbox",
+        name="INBOX", display_name="Inbox",
+    )
+    db.add(folder)
+    await db.flush()
+    message = MailMessage(
+        workspace_id=workspace.id, account_id=account.id, folder_id=folder.id,
+        direction="inbound", status="received", subject="  Заказ\r\n №\u202e42  ",
+        from_address="sender@example.com", body_text="Hidden body",
+    )
+    db.add(message)
+    await db.flush()
+    delivery = await enqueue_personal_mail_push_delivery(
+        db, workspace_id=workspace.id, user_id=user.id,
+        account_id=account.id, message_id=message.id,
+    )
+    assert delivery and delivery.body == PERSONAL_MAIL_PUSH_BODY
+    await db.execute(
+        sa.update(WebPushSubscription)
+        .where(WebPushSubscription.endpoint_hash == endpoint_hash(endpoints[0]))
+        .values(show_mail_subject=True)
+    )
+    await db.commit()
+    notifications: dict[str, dict[str, str]] = {}
+
+    async def provider(**kwargs: Any) -> object:
+        notifications[kwargs["subscription_info"]["endpoint"]] = json.loads(kwargs["data"])
+        return object()
+
+    sender = WebPushSender(
+        session_factory=SessionLocal, cipher=cipher, vapid_private_key="test",
+        vapid_subject="mailto:notifications@example.com", webpush_call=provider,
+    )
+    await sender(delivery)
+    assert notifications[endpoints[0]] == {
+        "title": PERSONAL_MAIL_PUSH_SUBJECT, "body": "Заказ № 42",
+        "url": "/mail", "tag": f"notification:{delivery.id}",
+    }
+    assert notifications[endpoints[1]]["body"] == PERSONAL_MAIL_PUSH_BODY
+    assert "Hidden body" not in str(notifications) and "sender@" not in str(notifications)
+    await db.refresh(delivery)
+    assert delivery.subject == PERSONAL_MAIL_PUSH_SUBJECT
+    assert delivery.body == PERSONAL_MAIL_PUSH_BODY
+
+    message.subject = " \n\t\u202e "
+    await db.flush()
+    assert await mail_subject_for_push(db, delivery) is None
+    message.subject = "Т" * 145
+    await db.flush()
+    assert await mail_subject_for_push(db, delivery) == "Т" * 139 + "…"
+    folder.kind = "trash"
+    await db.flush()
+    assert await mail_subject_for_push(db, delivery) is None
+    folder.kind = "inbox"
+    account.status = "disconnected"
+    await db.flush()
+    assert await mail_subject_for_push(db, delivery) is None
 
 
 @pytest.mark.asyncio

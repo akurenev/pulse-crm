@@ -46,6 +46,14 @@ DEFAULT_MAX_ATTEMPTS = 5
 MAX_ERROR_LENGTH = 4_000
 
 
+class RetryJob(RuntimeError):
+    """A definite, temporary rejection with a provider-specific retry interval."""
+
+    def __init__(self, detail: str, *, delay_seconds: float) -> None:
+        super().__init__(detail)
+        self.delay_seconds = delay_seconds
+
+
 class AsyncSessionContext(Protocol):
     async def __aenter__(self) -> AsyncSession: ...
 
@@ -143,6 +151,17 @@ class RecoveryResult:
 type JobHandler = Callable[[ClaimedJob], Awaitable[None]]
 
 
+@dataclass(frozen=True, slots=True)
+class LongRunningJob:
+    """A single slot per job type per supervisor, with its own lease and deadline."""
+
+    handler: JobHandler
+    timeout_seconds: float
+
+    async def __call__(self, job: ClaimedJob) -> None:
+        await self.handler(job)
+
+
 async def enqueue_job(
     session: AsyncSession,
     job_type: str,
@@ -215,6 +234,8 @@ async def claim_jobs(
     limit: int = 1,
     lease_seconds: float = DEFAULT_LEASE_SECONDS,
     now: datetime | None = None,
+    long_leases: Mapping[str, float] | None = None,
+    busy_types: frozenset[str] = frozenset(),
 ) -> list[BackgroundJob]:
     """Atomically lease runnable jobs using ``FOR UPDATE SKIP LOCKED``.
 
@@ -245,15 +266,23 @@ async def claim_jobs(
         .limit(limit)
         .with_for_update(skip_locked=True)
     )
+    if busy_types:
+        statement = statement.where(BackgroundJob.job_type.not_in(busy_types))
     result = await session.execute(statement)
-    jobs = list(result.scalars().all())
-    lease_until = claimed_at + timedelta(seconds=lease_seconds)
-
-    for job in jobs:
+    jobs: list[BackgroundJob] = []
+    reserved: set[str] = set()
+    for job in result.scalars().all():
+        if job.job_type in reserved:
+            continue
+        lease = lease_seconds
+        if long_leases and job.job_type in long_leases:
+            reserved.add(job.job_type)
+            lease = max(lease, long_leases[job.job_type])
+        jobs.append(job)
         job.status = _job_status(RUNNING)
         job.attempts += 1
         job.lease_owner = lease_owner
-        job.lease_until = lease_until
+        job.lease_until = claimed_at + timedelta(seconds=lease)
 
     if jobs:
         await session.flush()
@@ -440,6 +469,12 @@ class JobSupervisor:
             raise ValueError("lease_seconds must be greater than job_timeout_seconds")
 
         self.handlers = dict(handlers)
+        self._long_leases = {
+            name: handler.timeout_seconds + (lease_seconds - job_timeout_seconds)
+            for name, handler in self.handlers.items()
+            if isinstance(handler, LongRunningJob)
+        }
+        self._busy_types: set[str] = set()
         self.session_factory = session_factory
         self.concurrency = concurrency
         self.batch_size = min(batch_size or concurrency, concurrency)
@@ -518,6 +553,7 @@ class JobSupervisor:
         finally:
             self._running = False
             self._active_tasks.clear()
+            self._busy_types.clear()
 
     def _touch_heartbeat(self) -> None:
         self._last_heartbeat_monotonic = time.monotonic()
@@ -601,6 +637,8 @@ class JobSupervisor:
                             self.worker_id,
                             limit=min(capacity, self.batch_size),
                             lease_seconds=self.lease_seconds,
+                            long_leases=self._long_leases,
+                            busy_types=frozenset(self._busy_types),
                         )
                         claimed = [ClaimedJob.from_model(job) for job in models]
             except (DBAPIError, SQLAlchemyTimeoutError) as exc:
@@ -619,6 +657,8 @@ class JobSupervisor:
                     name=f"job-{job.job_type}-{job.id}",
                 )
                 self._active_tasks.add(task)
+                if job.job_type in self._long_leases:
+                    self._busy_types.add(job.job_type)
                 task.add_done_callback(self._active_tasks.discard)
 
     async def _wait_for_capacity(self) -> None:
@@ -640,6 +680,8 @@ class JobSupervisor:
             # Do not rerun a handler whose side effect may already have happened,
             # or cancel unrelated jobs. Its lease is recovered durably later.
             self._database_unavailable("acknowledgement", exc)
+        finally:
+            self._busy_types.discard(job.job_type)
 
     async def _execute_and_acknowledge(self, job: ClaimedJob) -> None:
         handler = self.handlers.get(job.job_type)
@@ -655,7 +697,15 @@ class JobSupervisor:
             result = handler(job)
             if not inspect.isawaitable(result):
                 raise TypeError(f"handler for {job.job_type!r} must be async")
-            await asyncio.wait_for(result, timeout=self.job_timeout_seconds)
+            timeout = (
+                handler.timeout_seconds
+                if isinstance(handler, LongRunningJob)
+                else self.job_timeout_seconds
+            )
+            await asyncio.wait_for(result, timeout=timeout)
+        except RetryJob as exc:
+            await self._acknowledge_failure(job, exc, retryable=True)
+            return
         except asyncio.CancelledError:
             # Do not acknowledge cancellation. A replacement process will
             # recover the lease, preserving at-least-once execution.
@@ -696,6 +746,9 @@ class JobSupervisor:
                     error,
                     lease_owner=job.lease_owner,
                     retryable=retryable,
+                    retry_delay_seconds=error.delay_seconds
+                    if isinstance(error, RetryJob)
+                    else None,
                 )
         if status is None:
             logger.warning(

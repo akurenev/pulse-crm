@@ -1,0 +1,17 @@
+# Optional overlay. Both sources are host files outside the build context.
+services:
+  webapp:
+    environment:
+      PULSE_FCM_CLIENT_FILE: /run/secrets/google-services.json
+      PULSE_FCM_CREDENTIALS_FILE: /run/secrets/fcm-credentials.json
+    secrets:
+      - source: fcm_client
+        target: google-services.json
+      - source: fcm_credentials
+        target: fcm-credentials.json
+
+secrets:
+  fcm_client:
+    file: ${PULSE_FCM_CLIENT_FILE:?Set the host path to the Android client configuration}
+  fcm_credentials:
+    file: ${PULSE_FCM_CREDENTIALS_FILE:?Set the host path to the FCM service account}

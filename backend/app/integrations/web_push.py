@@ -17,14 +17,18 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.integrations.android_subscriptions import active_devices
 from app.integrations.channels.base import SendResult
 from app.integrations.models import (
     NotificationAudience,
     NotificationDelivery,
     WebPushSubscription,
 )
+from app.integrations.notifications import ASSIGNEE_SUFFIX, requires_deal_assignment
 from app.integrations.secrets import SecretCipher, SecretCipherError
-from app.models import DeliveryStatus, OutboxEvent, User
+from app.mail.models import MailAccount, MailFolder, MailMessage
+from app.models import Deal, DeliveryStatus, OutboxEvent, User
+from app.services.access import notification_target_access_allowed
 from app.services.jobs import SessionFactory
 
 MAX_ACTIVE_SUBSCRIPTIONS_PER_USER = 10
@@ -35,6 +39,7 @@ TEST_PUSH_BODY = "Тестовое push-уведомление. Уведомле
 PERSONAL_MAIL_PUSH_SUBJECT = "Новое письмо"
 PERSONAL_MAIL_PUSH_BODY = "Получено новое письмо."
 PERSONAL_MAIL_PUSH_PREFIX = "web-push:mail:"
+MAIL_SUBJECT_LIMIT = 140
 
 
 class WebPushDeliveryError(RuntimeError):
@@ -71,6 +76,13 @@ class _NoRedirectSession:
         return self._session.post(*args, **kwargs)
 
 
+def _push_key(delivery: NotificationDelivery) -> str:
+    # Only the optional second transport gets a separate deduplication key.
+    if delivery.channel == "android_push":
+        return delivery.dedupe_key.removeprefix("android:")
+    return delivery.dedupe_key
+
+
 def is_trusted_test_push_delivery(delivery: NotificationDelivery) -> bool:
     """Recognize only the targetless delivery produced by ``POST /push/test``.
 
@@ -84,10 +96,10 @@ def is_trusted_test_push_delivery(delivery: NotificationDelivery) -> bool:
     prefix = (
         f"web-push:test:{delivery.workspace_id}:{delivery.recipient_id}:"
     )
-    bucket = delivery.dedupe_key.removeprefix(prefix)
+    bucket = _push_key(delivery).removeprefix(prefix)
     return bool(
         delivery.audience is NotificationAudience.employee
-        and delivery.channel == "web_push"
+        and delivery.channel in {"web_push", "android_push"}
         and delivery.rule_id is None
         and delivery.template_id is None
         and delivery.recipient_address == str(delivery.recipient_id)
@@ -95,7 +107,7 @@ def is_trusted_test_push_delivery(delivery: NotificationDelivery) -> bool:
         and delivery.body == TEST_PUSH_BODY
         and delivery.target_entity_type is None
         and delivery.target_entity_id is None
-        and delivery.dedupe_key.startswith(prefix)
+        and _push_key(delivery).startswith(prefix)
         and bucket
         and bucket.isascii()
         and bucket.isdecimal()
@@ -109,7 +121,7 @@ def trusted_personal_mail_push_ids(
 
     if delivery.recipient_id is None:
         return None
-    key = delivery.dedupe_key.removeprefix(PERSONAL_MAIL_PUSH_PREFIX)
+    key = _push_key(delivery).removeprefix(PERSONAL_MAIL_PUSH_PREFIX)
     account_id, separator, message_id = key.partition(":")
     if not separator or ":" in message_id:
         return None
@@ -120,7 +132,7 @@ def trusted_personal_mail_push_ids(
         return None
     if not (
         delivery.audience is NotificationAudience.employee
-        and delivery.channel == "web_push"
+        and delivery.channel in {"web_push", "android_push"}
         and delivery.rule_id is None
         and delivery.template_id is None
         and delivery.recipient_address == str(delivery.recipient_id)
@@ -128,11 +140,47 @@ def trusted_personal_mail_push_ids(
         and delivery.body == PERSONAL_MAIL_PUSH_BODY
         and delivery.target_entity_type is None
         and delivery.target_entity_id is None
-        and delivery.dedupe_key
+        and _push_key(delivery)
         == f"{PERSONAL_MAIL_PUSH_PREFIX}{parsed_account_id}:{parsed_message_id}"
     ):
         return None
     return parsed_account_id, parsed_message_id
+
+
+async def mail_subject_for_push(
+    session: AsyncSession, delivery: NotificationDelivery
+) -> str | None:
+    """Fetch only the subject at dispatch time. Never put it in the outbox or delivery."""
+    ids = trusted_personal_mail_push_ids(delivery)
+    if ids is None:
+        return None
+    account_id, message_id = ids
+    subject = await session.scalar(
+        sa.select(MailMessage.subject)
+        .join(MailAccount, MailAccount.id == MailMessage.account_id)
+        .join(MailFolder, MailFolder.id == MailMessage.folder_id)
+        .where(
+            MailMessage.id == message_id,
+            MailMessage.account_id == account_id,
+            MailMessage.workspace_id == delivery.workspace_id,
+            MailMessage.direction == "inbound",
+            MailMessage.status == "received",
+            MailAccount.owner_id == delivery.recipient_id,
+            MailAccount.workspace_id == delivery.workspace_id,
+            MailAccount.status.in_(("active", "degraded")),
+            MailFolder.workspace_id == delivery.workspace_id,
+            MailFolder.account_id == account_id,
+            MailFolder.kind == "inbox",
+        )
+    )
+    if not subject:
+        return None
+    # Mail headers are untrusted. Remove line breaks and invisible direction overrides.
+    line = "".join(char if char.isprintable() else " " for char in subject)
+    line = " ".join(line.split())
+    if len(line) > MAIL_SUBJECT_LIMIT:
+        return line[: MAIL_SUBJECT_LIMIT - 1].rstrip() + "…"
+    return line or None
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -239,6 +287,16 @@ async def register_subscription(
             set_={
                 "workspace_id": workspace_id,
                 "user_id": user_id,
+                # A browser endpoint can be reassigned on a shared device.
+                "show_mail_subject": sa.case(
+                    (
+                        _active_subscription_predicate(
+                            workspace_id=workspace_id, user_id=user_id, now=current_time
+                        ),
+                        WebPushSubscription.show_mail_subject,
+                    ),
+                    else_=False,
+                ),
                 "encrypted_subscription": encrypted,
                 "encryption_key_id": cipher.key_id,
                 "expiration_time": expiration_time,
@@ -367,9 +425,53 @@ async def enqueue_web_push_delivery(
     template_id: uuid.UUID | None = None,
     target_entity_type: str | None = None,
     target_entity_id: uuid.UUID | None = None,
+    browser_enabled: bool = True,
+    android_enabled: bool = True,
+) -> QueuedWebPushDelivery | None:
+    now = scheduled_at or datetime.now(UTC)
+    browser = browser_enabled and await has_active_subscription(
+        session, workspace_id=workspace_id, user_id=user_id, now=now,
+    )
+    android = android_enabled and await session.scalar(
+        sa.select(active_devices(workspace_id, user_id, now).exists())
+    )
+    if not browser and not android:
+        return None
+
+    async def enqueue(channel: str, key: str) -> QueuedWebPushDelivery:
+        return await _enqueue_transport(
+            session, channel=channel, workspace_id=workspace_id, user_id=user_id,
+            subject=subject, body=body, dedupe_key=key, scheduled_at=now,
+            rule_id=rule_id, template_id=template_id, target_entity_type=target_entity_type,
+            target_entity_id=target_entity_id,
+        )
+
+    # One event key enforces deduplication even if the user switches devices.
+    # Each actual transport has its own retries, authorization and outbox event.
+    primary = await enqueue("web_push" if browser else "android_push", dedupe_key)
+    if primary.created and browser and android:
+        await enqueue("android_push", f"android:{dedupe_key}")
+    return primary
+
+
+async def _enqueue_transport(
+    session: AsyncSession,
+    *,
+    channel: str,
+    workspace_id: uuid.UUID,
+    user_id: uuid.UUID,
+    subject: str | None,
+    body: str,
+    dedupe_key: str,
+    scheduled_at: datetime | None = None,
+    rule_id: uuid.UUID | None = None,
+    template_id: uuid.UUID | None = None,
+    target_entity_type: str | None = None,
+    target_entity_id: uuid.UUID | None = None,
 ) -> QueuedWebPushDelivery:
     if (target_entity_type is None) != (target_entity_id is None) or (
-        target_entity_type is not None and target_entity_type not in {"deal", "task"}
+        target_entity_type is not None
+        and target_entity_type not in {"deal", "task", "ticket", "topic"}
     ):
         raise ValueError("invalid web push target")
     due_at = scheduled_at or datetime.now(UTC)
@@ -383,7 +485,7 @@ async def enqueue_web_push_delivery(
                 rule_id=rule_id,
                 template_id=template_id,
                 audience=NotificationAudience.employee,
-                channel="web_push",
+                channel=channel,
                 recipient_id=user_id,
                 recipient_address=str(user_id),
                 subject=subject,
@@ -425,7 +527,7 @@ async def enqueue_web_push_delivery(
             aggregate_id=delivery.id,
             payload={
                 "delivery_id": str(delivery.id),
-                "channel": "web_push",
+                "channel": channel,
                 "scheduled_at": due_at.isoformat(),
             },
             available_at=due_at,
@@ -445,13 +547,6 @@ async def enqueue_personal_mail_push_delivery(
 ) -> NotificationDelivery | None:
     """Queue a privacy-preserving push for a newly received personal letter."""
 
-    if not await has_active_subscription(
-        session,
-        workspace_id=workspace_id,
-        user_id=user_id,
-        now=scheduled_at,
-    ):
-        return None
     queued = await enqueue_web_push_delivery(
         session,
         workspace_id=workspace_id,
@@ -461,7 +556,7 @@ async def enqueue_personal_mail_push_delivery(
         dedupe_key=f"{PERSONAL_MAIL_PUSH_PREFIX}{account_id}:{message_id}",
         scheduled_at=scheduled_at,
     )
-    return queued.delivery
+    return queued.delivery if queued else None
 
 
 async def mirror_delivered_in_app_notification(
@@ -470,19 +565,26 @@ async def mirror_delivered_in_app_notification(
     delivery: NotificationDelivery,
     now: datetime,
 ) -> NotificationDelivery | None:
+    if delivery.channel != "in_app":
+        return None
+    return await enqueue_rule_push_delivery(session, delivery=delivery, now=now)
+
+
+async def enqueue_rule_push_delivery(
+    session: AsyncSession,
+    *,
+    delivery: NotificationDelivery,
+    now: datetime,
+) -> NotificationDelivery | None:
+    """Choose subscribed transports at dispatch time for both push-enabled rule modes."""
     if (
-        delivery.channel != "in_app"
+        delivery.channel not in {"in_app", "push"}
         or delivery.audience is not NotificationAudience.employee
         or delivery.recipient_id is None
     ):
         return None
-    if not await has_active_subscription(
-        session,
-        workspace_id=delivery.workspace_id,
-        user_id=delivery.recipient_id,
-        now=now,
-    ):
-        return None
+    prefix = "web-push:in-app" if delivery.channel == "in_app" else "push:rule"
+    suffix = ASSIGNEE_SUFFIX if requires_deal_assignment(delivery) else ""
     queued = await enqueue_web_push_delivery(
         session,
         workspace_id=delivery.workspace_id,
@@ -493,10 +595,10 @@ async def mirror_delivered_in_app_notification(
         template_id=delivery.template_id,
         target_entity_type=delivery.target_entity_type,
         target_entity_id=delivery.target_entity_id,
-        dedupe_key=f"web-push:in-app:{delivery.id}",
+        dedupe_key=f"{prefix}:{delivery.id}{suffix}",
         scheduled_at=now,
     )
-    return queued.delivery
+    return queued.delivery if queued else None
 
 
 def _truncate_utf8(value: str, maximum_bytes: int) -> str:
@@ -506,7 +608,35 @@ def _truncate_utf8(value: str, maximum_bytes: int) -> str:
     return encoded[:maximum_bytes].decode("utf-8", errors="ignore")
 
 
-def _web_push_url(delivery: NotificationDelivery) -> str:
+async def push_target_visible(
+    db: AsyncSession, delivery: NotificationDelivery, *, lock: bool = False
+) -> bool:
+    """Queue access and dynamic deal assignment apply to all roles, including owners."""
+    if requires_deal_assignment(delivery):
+        if delivery.target_entity_type != "deal" or delivery.recipient_id is None:
+            return False
+        target = sa.select(Deal.id).where(
+            Deal.id == delivery.target_entity_id,
+            Deal.workspace_id == delivery.workspace_id,
+            Deal.deleted_at.is_(None),
+            Deal.assignee_id == delivery.recipient_id,
+        )
+        if lock:
+            target = target.with_for_update()
+        return await db.scalar(target) is not None
+    if delivery.target_entity_type not in {"ticket", "topic"}:
+        return True
+    return await notification_target_access_allowed(
+        db,
+        workspace_id=delivery.workspace_id,
+        recipient_id=delivery.recipient_id,
+        target_entity_type=delivery.target_entity_type,
+        target_entity_id=delivery.target_entity_id,
+        lock_max_target=lock,
+    )
+
+
+def push_url(delivery: NotificationDelivery) -> str:
     """Build only the UUID-based relative routes supported by the PWA."""
 
     if trusted_personal_mail_push_ids(delivery) is not None:
@@ -521,13 +651,21 @@ def _web_push_url(delivery: NotificationDelivery) -> str:
         return f"/deals?deal={entity_id}"
     if delivery.target_entity_type == "task":
         return f"/tasks?task={entity_id}"
+    if delivery.target_entity_type == "ticket":
+        return f"/support?ticket={entity_id}"
+    if delivery.target_entity_type == "topic":
+        return f"/dialogs?topic={entity_id}"
     return DEFAULT_WEB_PUSH_URL
 
 
-def build_web_push_payload(delivery: NotificationDelivery) -> str:
+def build_web_push_payload(
+    delivery: NotificationDelivery, *, mail_subject: str | None = None
+) -> str:
     title = _truncate_utf8(delivery.subject or "Pulse CRM", 240)
     body = _truncate_utf8(delivery.body, 2_600)
-    safe_url = _web_push_url(delivery)
+    safe_url = push_url(delivery)
+    if mail_subject and trusted_personal_mail_push_ids(delivery):
+        body = mail_subject
     while True:
         payload = json.dumps(
             {
@@ -594,11 +732,9 @@ class WebPushSender:
             or delivery.recipient_id is None
         ):
             raise WebPushDeliveryError("web push delivery has an invalid recipient")
-        subscriptions = await self._active_subscriptions(
-            workspace_id=delivery.workspace_id,
-            user_id=delivery.recipient_id,
-        )
+        subscriptions, subject = await self._dispatch_targets(delivery)
         payload = build_web_push_payload(delivery)
+        preview = build_web_push_payload(delivery, mail_subject=subject) if subject else payload
 
         async def send_one(
             subscription: WebPushSubscription,
@@ -617,7 +753,7 @@ class WebPushSender:
                 # fresh mapping is mandatory for every device.
                 await self.webpush_call(
                     subscription_info=info,
-                    data=payload,
+                    data=preview if subscription.show_mail_subject else payload,
                     vapid_private_key=self.vapid_private_key,
                     vapid_claims={"sub": self.vapid_subject},
                     ttl=60,
@@ -664,22 +800,22 @@ class WebPushSender:
             sent_at=self.now(),
         )
 
-    async def _active_subscriptions(
-        self,
-        *,
-        workspace_id: uuid.UUID,
-        user_id: uuid.UUID,
-    ) -> tuple[WebPushSubscription, ...]:
+    async def _dispatch_targets(
+        self, delivery: NotificationDelivery
+    ) -> tuple[tuple[WebPushSubscription, ...], str | None]:
+        assert delivery.recipient_id is not None
         current_time = self.now()
         async with self.session_factory() as session:
+            if not await push_target_visible(session, delivery):
+                return (), None
             subscriptions = tuple(
                 (
                     await session.scalars(
                         sa.select(WebPushSubscription)
                         .where(
                             _active_subscription_predicate(
-                                workspace_id=workspace_id,
-                                user_id=user_id,
+                                workspace_id=delivery.workspace_id,
+                                user_id=delivery.recipient_id,
                                 now=current_time,
                             )
                         )
@@ -687,7 +823,10 @@ class WebPushSender:
                     )
                 ).all()
             )
-        return subscriptions
+            subject = None
+            if any(device.show_mail_subject for device in subscriptions):
+                subject = await mail_subject_for_push(session, delivery)
+        return subscriptions, subject
 
     def _decrypt_subscription(self, subscription: WebPushSubscription) -> dict[str, Any]:
         raw = self.cipher.decrypt(
@@ -729,12 +868,16 @@ class WebPushSender:
                     }
                     if succeeded:
                         values["last_success_at"] = current_time
+                    if not active:
+                        values["show_mail_subject"] = False
                     await session.execute(
                         sa.update(WebPushSubscription)
                         .where(
                             WebPushSubscription.id == subscription.id,
                             WebPushSubscription.workspace_id == subscription.workspace_id,
                             WebPushSubscription.user_id == subscription.user_id,
+                            WebPushSubscription.encrypted_subscription
+                            == subscription.encrypted_subscription,
                         )
                         .values(**values)
                     )
@@ -761,8 +904,10 @@ __all__ = [
     "endpoint_hash",
     "enqueue_web_push_delivery",
     "enqueue_personal_mail_push_delivery",
+    "enqueue_rule_push_delivery",
     "has_active_subscription",
     "is_trusted_test_push_delivery",
+    "mail_subject_for_push",
     "mirror_delivered_in_app_notification",
     "register_subscription",
     "subscription_aad",

@@ -72,6 +72,9 @@ class FakeIMAP:
         self.calls: list[tuple[Any, ...]] = []
         self.appended = False
         self.validity = 4
+        self.uids = set(range(1, 13))
+        self.deleted: set[int] = set()
+        self.earliest_recent_uid = 1
 
     def login(self, username: str, password: str) -> tuple[str, list[bytes]]:
         return "OK", [b"OK"]
@@ -91,7 +94,14 @@ class FakeIMAP:
         if command == "SEARCH":
             if "HEADER" in args:
                 return "OK", [b"7" if self.appended else b""]
-            return "OK", [b"1 2 3 4 5 6 7 8 9 10 11 12"]
+            found = self.uids.copy()
+            if "UID" in args:
+                found.intersection_update(map(int, args[1].split(",")))
+            if "SINCE" in args:
+                found = {uid for uid in found if uid >= self.earliest_recent_uid}
+            if "DELETED" in args:
+                found.intersection_update(self.deleted)
+            return "OK", [" ".join(map(str, sorted(found))).encode()]
         if command == "FETCH":
             if args[-1] == "(RFC822.SIZE)":
                 return "OK", [b"1 (RFC822.SIZE 500)"]
@@ -162,7 +172,7 @@ def test_mime_build_is_stable_and_does_not_emit_bcc() -> None:
 async def test_transport_rejects_untrusted_hosts_before_connecting() -> None:
     client = FakeSMTP()
     settings = account()
-    settings.imap_host = "localhost"
+    settings.smtp_host = "localhost"
     with pytest.raises(MailTransportError, match="not allowed"):
         await transport(smtp_factory=lambda *args, **kwargs: client).send(
             settings,
@@ -214,6 +224,140 @@ async def test_sync_is_paged_readonly_and_resets_uid_on_validity_change() -> Non
     assert ("SELECT", '"INBOX"', True) in client.calls
     assert any(call[0] == "SEARCH" and "SINCE" in call for call in client.calls)
     assert not any("BODY[]" in str(call) or "CLOSE" in call for call in client.calls)
+
+
+async def test_deleted_messages_can_be_restored_without_rewinding_uid_or_expunging() -> None:
+    client = FakeIMAP()
+    client.uids = set(range(1, 150))
+    client.deleted = {2, 122, 149}
+    mail = transport(imap_ssl_factory=lambda *args, **kwargs: client)
+    auth = {"username": "employee@example.com", "password": "test-only"}
+    snapshot = await mail.sync_folder(
+        account(),
+        auth,
+        path="INBOX",
+        uidvalidity=4,
+        last_uid=145,
+        sync_days=30,
+        known_uids=tuple(range(1, 146)),
+    )
+    assert snapshot.existing_uids == client.uids - client.deleted
+    assert snapshot.deferred_uids == {2, 122, 149}
+    assert [item.uid for item in snapshot.messages] == [146, 147, 148]
+    assert snapshot.last_uid == 149 and not snapshot.has_more
+    assert not any(
+        set(map(int, call[1].split(","))) & client.deleted
+        for call in client.calls
+        if call[0] == "FETCH"
+    )
+    client.uids.remove(122)  # Expunged by another client.
+    client.deleted.clear()
+    restored = await mail.sync_folder(
+        account(),
+        auth,
+        path="INBOX",
+        uidvalidity=4,
+        last_uid=snapshot.last_uid,
+        sync_days=30,
+        deferred_uids=snapshot.deferred_uids,
+    )
+    assert [item.uid for item in restored.messages] == [2, 149]
+    assert not restored.deferred_uids and restored.last_uid == 149
+    assert all(c[0] in {"SELECT", "SEARCH", "FETCH"} for c in client.calls)
+    assert all(c[2] for c in client.calls if c[0] == "SELECT")
+
+
+async def test_restored_pages_are_bounded_and_ignore_stale_or_out_of_window_uids() -> None:
+    client = FakeIMAP()
+    client.uids = set(range(1, 30))
+    client.earliest_recent_uid = 5
+    client.deleted = client.uids.copy()
+    mail = transport(imap_ssl_factory=lambda *args, **kwargs: client)
+    auth = {"username": "employee@example.com", "password": "test-only"}
+    snapshot = await mail.sync_folder(
+        account(),
+        auth,
+        path="INBOX",
+        uidvalidity=3,
+        last_uid=100,
+        sync_days=30,
+        known_uids=(1, 2),
+        deferred_uids=frozenset({3, 4}),
+    )
+    assert not snapshot.messages and not snapshot.existing_uids
+    assert snapshot.deferred_uids == set(range(5, 30))
+    assert snapshot.last_uid == 29
+    client.deleted.clear()
+    for first, last in ((5, 15), (15, 25), (25, 30)):
+        snapshot = await mail.sync_folder(
+            account(),
+            auth,
+            path="INBOX",
+            uidvalidity=4,
+            last_uid=snapshot.last_uid,
+            sync_days=30,
+            deferred_uids=snapshot.deferred_uids,
+        )
+        assert [item.uid for item in snapshot.messages] == list(range(first, last))
+        assert snapshot.last_uid == 29
+        assert snapshot.has_more == (last < 30)
+        assert snapshot.deferred_uids == set(range(last, 30))
+
+
+async def test_batch_flags_retry_keeps_visible_uids_after_an_external_move() -> None:
+    class RacingIMAP(FakeIMAP):
+        def uid(self, command: str, *args: Any) -> tuple[str, builtins.list[Any]]:
+            if command == "FETCH" and args[0] == "1,2,3":
+                self.uids.remove(2)
+                self.deleted.add(3)
+                return "NO", [b"failure"]
+            return super().uid(command, *args)
+
+    client = RacingIMAP()
+    snapshot = await transport(imap_ssl_factory=lambda *args, **kwargs: client).sync_folder(
+        account(),
+        {"username": "employee@example.com", "password": "test-only"},
+        path="INBOX",
+        uidvalidity=4,
+        last_uid=12,
+        sync_days=30,
+        known_uids=(1, 2, 3),
+    )
+    assert ("FETCH", "1", "(UID FLAGS)") in client.calls
+    assert snapshot.flags == {1: frozenset({r"\Seen", r"\Flagged"})}
+    assert not snapshot.existing_uids.intersection({2, 3})
+    assert snapshot.deferred_uids == {3}
+
+
+@pytest.mark.parametrize("race", ["expunged", "empty", "flagged", "rejected"])
+async def test_fetch_only_suppresses_verified_external_deletions(race: str) -> None:
+    class RacingIMAP(FakeIMAP):
+        def uid(self, command: str, *args: Any) -> tuple[str, builtins.list[Any]]:
+            if command == "FETCH" and args[0] == "11" and "BODY.PEEK" in args[1]:
+                if race == "flagged":
+                    return "OK", [(b"1 (UID 11 FLAGS (\\dElEtEd))", b"Subject: Gone\r\n\r\n")]
+                if race != "rejected":
+                    self.uids.remove(11)
+                return ("OK", [None]) if race == "empty" else ("NO", [b"failure"])
+            return super().uid(command, *args)
+
+    client = RacingIMAP()
+    call = transport(imap_ssl_factory=lambda *args, **kwargs: client).sync_folder(
+        account(),
+        {"username": "employee@example.com", "password": "test-only"},
+        path="INBOX",
+        uidvalidity=4,
+        last_uid=10,
+        sync_days=30,
+    )
+    if race == "rejected":
+        with pytest.raises(MailTransportError, match="rejected"):
+            await call
+        return
+    result = await call
+    assert [item.uid for item in result.messages] == [12]
+    assert 11 not in result.existing_uids
+    assert result.deferred_uids == ({11} if race == "flagged" else set())
 
 
 async def test_sent_append_retry_searches_existing_message_id() -> None:
@@ -328,3 +472,95 @@ async def test_smtp_total_pre_data_deadline_stops_without_delivery(
             recipients=("customer@example.com",),
         )
     assert client.deliveries == 0 and client.closed
+
+
+async def test_invalid_outgoing_settings_do_not_block_imap_and_vice_versa() -> None:
+    from app.mail.diagnostics import MailProblem
+
+    settings = account()
+    imap = FakeIMAP()
+    smtp = FakeSMTP()
+    mail = transport(imap_ssl_factory=lambda *a, **k: imap, smtp_factory=lambda *a, **k: smtp)
+    credentials = {"username": settings.email, "password": "test-only"}
+    settings.smtp_security = "ssl"
+    assert len(await mail.folders(settings, credentials)) == 2
+    with pytest.raises(MailTransportError) as failure:
+        await mail.check(settings, credentials)
+    assert failure.value.problem is MailProblem.SMTP_PORT
+    settings.imap_host = "localhost"
+    settings.smtp_security = "starttls"
+    with pytest.raises(MailTransportError, match="not allowed"):
+        await mail.folders(settings, credentials)
+    assert not smtp.deliveries
+
+
+async def test_imap_credentials_rejection_is_safe_and_specific() -> None:
+    import imaplib
+
+    from app.mail.diagnostics import MailProblem
+
+    class Rejected(FakeIMAP):
+        def login(self, username: str, password: str) -> tuple[str, list[bytes]]:
+            raise imaplib.IMAP4.error("private server details")
+
+    mail = transport(imap_ssl_factory=lambda *a, **k: Rejected())
+    with pytest.raises(MailTransportError) as failure:
+        await mail.folders(account(), {"username": "test", "password": "test-only"})
+    assert failure.value.problem is MailProblem.IMAP_LOGIN
+    assert "private" not in str(failure.value)
+
+
+async def test_fetch_reads_uid_and_flags_after_literal_without_merging_other_updates() -> None:
+    class TrailingUID(FakeIMAP):
+        def uid(self, command: str, *args: Any) -> tuple[str, builtins.list[Any]]:
+            if command == "FETCH" and "BODY.PEEK" in args[-1]:
+                return "OK", [
+                    b"2 (UID 8 FLAGS (\\Deleted))",
+                    (b"3 (BODY[] {3}", b"abc"),
+                    b" UID 12 FLAGS (\\Seen))",
+                    b"4 (UID 9 FLAGS (\\Flagged))",
+                ]
+            return super().uid(command, *args)
+
+    snapshot = await transport(imap_ssl_factory=lambda *a, **k: TrailingUID()).sync_folder(
+        account(),
+        {"username": "test", "password": "test-only"},
+        path="INBOX",
+        uidvalidity=4,
+        last_uid=11,
+        sync_days=30,
+    )
+    assert snapshot.last_uid == 12
+    (message,) = snapshot.messages
+    assert message.uid == 12 and message.raw == b"abc" and message.flags == {r"\Seen"}
+
+
+@pytest.mark.parametrize(
+    "incomplete", ["missing_search", "flags_only", "unrelated_body", "unrelated_flags"]
+)
+async def test_incomplete_server_responses_do_not_advance_sync(incomplete: str) -> None:
+    from app.mail.diagnostics import MailProblem
+
+    class Incomplete(FakeIMAP):
+        def uid(self, command: str, *args: Any) -> tuple[str, builtins.list[Any]]:
+            if command == "SEARCH" and args == ("ALL",) and incomplete == "missing_search":
+                return "OK", [None]
+            if command == "FETCH" and "BODY.PEEK" in args[-1]:
+                if incomplete == "flags_only":
+                    return "OK", [b"2 (UID 8 FLAGS (\\Seen))"]
+                if incomplete == "unrelated_flags":
+                    return "OK", [(b"2 (BODY[] {3}", b"abc"), b"3 (UID 11 FLAGS (\\Seen))"]
+                return "OK", [(b"2 (UID 8 FLAGS ())", b"Subject: Wrong UID")]
+            return super().uid(command, *args)
+
+    with pytest.raises(MailTransportError) as failure:
+        await transport(imap_ssl_factory=lambda *a, **k: Incomplete()).sync_folder(
+            account(),
+            {"username": "test", "password": "test-only"},
+            path="INBOX",
+            uidvalidity=4,
+            last_uid=10,
+            sync_days=30,
+        )
+    expected = MailProblem.SEARCH if incomplete == "missing_search" else MailProblem.FETCH
+    assert failure.value.problem is expected

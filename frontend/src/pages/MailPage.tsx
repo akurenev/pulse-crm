@@ -1,20 +1,23 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, ArrowLeft, CheckCheck, ChevronDown, Download, FileText, Forward, Inbox, Link2, Mail, MailOpen, Paperclip, Pencil, Plus, RefreshCw, Reply, ReplyAll, Search, Send, Settings2, ShieldCheck, Star, Trash2 } from "lucide-react";
-import { useDeferredValue, useState } from "react";
-import { Link } from "react-router-dom";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import { ArrowDownUp, ArrowLeft, CheckCheck, ChevronDown, Mail, MailOpen, Plus, RefreshCw, Settings, ShieldCheck, X } from "lucide-react";
+import { useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 
 import { Button } from "../components/Button";
 import { demoDraft, demoMailAccount, demoMailFolders, demoMailMessages } from "../features/mail/demo";
-import { composeFromMessage, downloadMailAttachment, fileSize, mailError, mailStatusLabels, messageDate } from "../features/mail/helpers";
-import { MailCrmActions } from "../features/mail/MailCrmActions";
+import { composeFromMessage, downloadMailAttachment, mailError, messageDate } from "../features/mail/helpers";
+import { MailFolders, MailList, type MailFilter } from "../features/mail/MailList";
+import { MailPreferences } from "../features/mail/MailPreferences";
+import { MailReader } from "../features/mail/MailReader";
+import "../features/mail/mail.css";
 import { MailAccountEditor, MailComposer, MailLinkDialog } from "../features/mail/MailDialogs";
 import { api, ApiError, remoteEnabled } from "../lib/api";
 import type { CursorPage } from "../types/api";
-import type { MailAccount, MailAccountInput, MailAttachment, MailCompose, MailFolder, MailMessage } from "../types/mail";
+import type { MailAccount, MailAccountInput, MailAccountPreferences, MailAttachment, MailCompose, MailFolder, MailMessage } from "../types/mail";
 
 const blankCompose: MailCompose = { subject: "", to_addresses: [], cc_addresses: [], bcc_addresses: [], body_text: "" };
-const folderIcons = { inbox: Inbox, sent: Send, outbox: Send, drafts: FileText, trash: Trash2, archive: Archive, spam: ShieldCheck, custom: Mail };
-type ComposerState = { initial: MailCompose; draft?: MailMessage; forward?: boolean; forwardedAttachments?: MailAttachment[] };
+type ComposerState = { account: MailAccount; initial: MailCompose; draft?: MailMessage; forward?: boolean; forwardedAttachments?: MailAttachment[] };
 
 export default function MailPage() {
   const queryClient = useQueryClient();
@@ -24,28 +27,45 @@ export default function MailPage() {
   const [folderSelection, setFolderSelection] = useState("inbox");
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search.trim());
-  const [unread, setUnread] = useState(false);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [filter, setFilter] = useState<MailFilter>("all");
+  const [expanded, setExpanded] = useState(false);
+  const navigate = useNavigate();
+  const location = useLocation();
+  const reader = location.state?.mailReader;
+  const activeEntry = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    activeEntry.current = location.key;
+    return () => { activeEntry.current = null; };
+  }, [location.key]);
   const [accountEditor, setAccountEditor] = useState<"new" | "edit" | null>(null);
+  const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [composer, setComposer] = useState<ComposerState | null>(null);
   const [linking, setLinking] = useState(false);
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
-  const accountsQuery = useQuery({ queryKey: ["mail", "accounts"], queryFn: () => api.get<{ items: MailAccount[] }>("/mail/accounts"), enabled: remoteEnabled, refetchInterval: 30_000 });
+  const accountsQuery = useQuery({ queryKey: ["mail", "accounts"], queryFn: ({ signal }) => api.get<{ items: MailAccount[] }>("/mail/accounts", { signal }), enabled: remoteEnabled, refetchInterval: 30_000 });
   const accounts = remoteEnabled ? accountsQuery.data?.items ?? [] : demoAccounts;
-  const account = accounts.find((item) => item.id === accountSelection) ?? accounts[0];
+  const account = accounts.find((item) => item.id === accountSelection)
+    ?? accounts.find((item) => item.is_default && item.status !== "disabled")
+    ?? accounts.find((item) => item.status !== "disabled")
+    ?? accounts[0];
   const accountId = account?.id;
+  // A new default applies on the next visit, not while reading or composing.
+  useEffect(() => {
+    if (!accountSelection && accountId) setAccountSelection(accountId);
+  }, [accountSelection, accountId]);
+  const selectedId: string | undefined = accountId && reader?.accountId === accountId ? reader.id : undefined;
   const foldersQuery = useQuery({ queryKey: ["mail", "folders", accountId], queryFn: () => api.get<{ items: MailFolder[] }>(`/mail/accounts/${accountId}/folders`), enabled: remoteEnabled && !!accountId, refetchInterval: 15_000 });
   const folders = remoteEnabled ? foldersQuery.data?.items ?? [] : demoMailFolders.map((folder) => ({ ...folder, account_id: accountId ?? "demo-mail", unread_count: demoMessages.filter((item) => item.folder_id === folder.id && !item.is_read).length, total_count: demoMessages.filter((item) => item.folder_id === folder.id).length }));
   const folderId = folderSelection === "inbox" ? folders.find((folder) => folder.kind === "inbox")?.id : folderSelection || undefined;
   const messagesQuery = useInfiniteQuery({
-    queryKey: ["mail", "messages", accountId, folderId, deferredSearch, unread],
+    queryKey: ["mail", "messages", accountId, folderId, deferredSearch, filter],
     queryFn: ({ pageParam, signal }) => {
       const params = new URLSearchParams({ limit: "50" });
       if (folderId) params.set("folder_id", folderId);
       if (deferredSearch) params.set("search", deferredSearch);
-      if (unread) params.set("unread", "true");
+      if (filter !== "all") params.set(filter, "true");
       if (pageParam) params.set("cursor", pageParam);
       return api.get<CursorPage<MailMessage>>(`/mail/accounts/${accountId}/messages?${params}`, { signal });
     },
@@ -54,9 +74,27 @@ export default function MailPage() {
     enabled: remoteEnabled && !!accountId && foldersQuery.isSuccess,
     refetchInterval: 15_000,
   });
-  const messages = remoteEnabled ? messagesQuery.data?.pages.flatMap((page) => page.items) ?? [] : demoMessages.filter((item) => item.account_id === accountId && (!folderId || item.folder_id === folderId) && (!unread || !item.is_read) && `${item.subject} ${item.from_address} ${item.body_text}`.toLocaleLowerCase("ru").includes(deferredSearch.toLocaleLowerCase("ru")));
+  const messages = remoteEnabled ? messagesQuery.data?.pages.flatMap((page) => page.items) ?? []
+    : demoMessages.filter((item) => item.account_id === accountId && (!folderId || item.folder_id === folderId)
+      && (filter !== "unread" || !item.is_read) && (filter !== "starred" || item.is_starred)
+      && [item.subject, item.from_address, item.from_name, ...item.to_addresses, ...item.cc_addresses, item.body_text].join(" ")
+        .toLocaleLowerCase("ru").includes(deferredSearch.toLocaleLowerCase("ru")));
   const detailQuery = useQuery({ queryKey: ["mail", "message", selectedId], queryFn: () => api.get<MailMessage>(`/mail/messages/${selectedId}`), enabled: remoteEnabled && !!selectedId, refetchInterval: 15_000 });
-  const selected = remoteEnabled ? detailQuery.data : demoMessages.find((item) => item.id === selectedId);
+  const detail = remoteEnabled ? detailQuery.data : demoMessages.find((item) => item.id === selectedId);
+  // A failed background refetch retains the old body. Only a confirmed 404
+  // means the message is gone. A filter or a temporary outage need not close it.
+  const missing = detailQuery.error instanceof ApiError && detailQuery.error.status === 404;
+  const selected = !missing && detail?.account_id === accountId ? detail : undefined;
+  useEffect(() => {
+    if (!missing || !selectedId || activeEntry.current !== location.key) return;
+    activeEntry.current = null;
+    setLinking(false);
+    setNotice("Письмо удалено или перемещено.");
+    void navigate(-1);
+    queryClient.removeQueries({ queryKey: ["mail", "message", selectedId], exact: true });
+    void queryClient.invalidateQueries({ queryKey: ["mail", "messages", accountId] });
+    void queryClient.invalidateQueries({ queryKey: ["mail", "folders", accountId] });
+  }, [missing, selectedId, location.key, accountId, navigate, queryClient]);
   const threadQuery = useInfiniteQuery({
     queryKey: ["mail", "thread", accountId, selected?.thread_key],
     queryFn: ({ pageParam, signal }) => {
@@ -77,7 +115,9 @@ export default function MailPage() {
   }
   function storeMessage(message: MailMessage) {
     if (remoteEnabled) queryClient.setQueryData(["mail", "message", message.id], message);
-    else setDemoMessages((current) => [message, ...current.filter((item) => item.id !== message.id)]);
+    else setDemoMessages((current) => current.some((item) => item.id === message.id)
+      ? current.map((item) => item.id === message.id ? message : item)
+      : [message, ...current]);
   }
   async function run(action: () => Promise<void>) {
     setPending(true); setError(""); setNotice("");
@@ -89,25 +129,70 @@ export default function MailPage() {
     const result = remoteEnabled ? await api.patch<MailMessage>(`/mail/messages/${message.id}`, { ...patch, expected_version: message.version }) : { ...message, ...patch, version: message.version + 1 };
     storeMessage(result); await refresh();
   }
+  // A single history entry lets Back return from any thread/next message to the same list.
+  function closeMessage() {
+    // Moving/deleting may finish after the user has already navigated elsewhere.
+    if (activeEntry.current !== location.key) return;
+    if (selectedId) void navigate(-1);
+    setExpanded(false);
+  }
   async function openMessage(message: MailMessage) {
-    setSelectedId(message.id); setError("");
+    if (message.id === selectedId) return;
+    if (!selectedId) setExpanded(false);
+    void navigate({ pathname: location.pathname, search: location.search }, {
+      replace: !!selectedId, state: { mailReader: { accountId, id: message.id } },
+    });
+    setError("");
+    setNotice("");
     if (!message.is_read && message.status !== "draft") await run(() => patchMessage(message, { is_read: true }));
   }
-  function changeFolder(id: string) { setFolderSelection(id); setSelectedId(null); setError(""); }
+  function changeFolder(id: string) {
+    setFolderSelection(id);
+    closeMessage();
+    setError("");
+  }
+  function changeAccount(id: string) {
+    setAccountSelection(id);
+    changeFolder("inbox");
+    setFilter("all");
+    setSearch("");
+    setNotice("");
+  }
   async function saveAccount(input: MailAccountInput) {
     if (!remoteEnabled) {
-      const result = { ...demoMailAccount, ...input, id: accountEditor === "edit" ? account!.id : crypto.randomUUID(), has_credentials: false, version: (account?.version ?? 0) + 1 };
+      const result = { ...demoMailAccount, ...input, id: accountEditor === "edit" ? account!.id : crypto.randomUUID(), is_default: accountEditor === "edit" ? account!.is_default : !accounts.length, has_credentials: false, version: (account?.version ?? 0) + 1 };
       const { password: _password, ...safe } = result; void _password;
-      setDemoAccounts((current) => [safe, ...current.filter((item) => item.id !== safe.id)]); setAccountSelection(safe.id);
+      setDemoAccounts((current) => accountEditor === "edit"
+        ? current.map((item) => item.id === safe.id ? safe : item)
+        : [...current, safe]);
+      if (accountEditor === "new") changeAccount(safe.id);
     } else if (accountEditor === "edit" && account) {
-      await api.patch(`/mail/accounts/${account.id}`, { expected_version: account.version, display_name: input.display_name, sync_days: input.sync_days, ...(input.password ? { password: input.password } : {}), ...(account.status === "disabled" ? { status: "active" } : {}) });
+      await api.patch(`/mail/accounts/${account.id}`, {
+        expected_version: account.version, display_name: input.display_name, sync_days: input.sync_days,
+        imap_port: input.imap_port, imap_security: input.imap_security,
+        smtp_port: input.smtp_port, smtp_security: input.smtp_security,
+        ...(input.password ? { password: input.password } : {}),
+        ...(account.status === "disabled" ? { status: "active" } : {}),
+      });
     } else {
-      const created = await api.post<MailAccount>("/mail/accounts", input); setAccountSelection(created.id);
+      const created = await api.post<MailAccount>("/mail/accounts", input); changeAccount(created.id);
     }
-    await refresh(); setAccountEditor(null); setNotice(remoteEnabled ? "Ящик сохранён. Проверьте подключение и запустите синхронизацию." : "Демонстрационный ящик сохранён. Соединение с сервером не выполнялось.");
+    await refresh(); setAccountEditor(null); setError(""); setNotice(remoteEnabled ? "Ящик сохранён. Проверьте подключение и запустите синхронизацию." : "Демонстрационный ящик сохранён. Соединение с сервером не выполнялось.");
+  }
+  async function savePreferences(preferences: MailAccountPreferences) {
+    if (remoteEnabled) {
+      const result = await api.put<{ items: MailAccount[] }>("/mail/accounts/preferences", preferences);
+      await queryClient.cancelQueries({ queryKey: ["mail", "accounts"] });
+      queryClient.setQueryData(["mail", "accounts"], result);
+    } else {
+      setDemoAccounts(preferences.account_ids.map((id) => ({
+        ...accounts.find((item) => item.id === id)!, is_default: id === preferences.default_account_id,
+      })));
+    }
+    setNotice(remoteEnabled ? "Настройки ящиков сохранены." : "Настройки изменены до выхода из почты.");
   }
   async function saveCompose(compose: MailCompose, files: File[], send: boolean, draft: MailMessage | undefined, progress: (message: MailMessage, remainingFiles: File[]) => void): Promise<MailMessage> {
-    if (!account) throw new Error("No account");
+    if (!account || account.id !== composer?.account.id || account.status === "disabled") throw new ApiError("Mailbox unavailable", 404);
     let current: MailMessage;
     if (!remoteEnabled) {
       const forwarded = !draft && compose.forward_message_id ? demoMessages.find((item) => item.id === compose.forward_message_id)?.attachments ?? [] : [];
@@ -144,43 +229,138 @@ export default function MailPage() {
 
   const queryError = accountsQuery.error ?? foldersQuery.error ?? messagesQuery.error;
   const loading = remoteEnabled && (accountsQuery.isPending || (!!account && (foldersQuery.isPending || messagesQuery.isPending)));
-  const trashFolder = folders.find((folder) => folder.kind === "trash");
-  const canEdit = selected && ["draft", "failed"].includes(selected.status);
-  const canShare = selected && ["received", "sent"].includes(selected.status);
+  const index = messages.findIndex((item) => item.id === selectedId);
+  const folderProps = { folders, folderId, onFolder: changeFolder };
 
-  return <section className="page mail-page">
-    <header className="page-header"><div><h1>Почта</h1><p>Личная переписка и связь с вашими сделками</p></div><Button variant="primary" onClick={() => account ? setComposer({ initial: { ...blankCompose } }) : setAccountEditor("new")}><Plus size={17} />{account ? "Написать письмо" : "Подключить ящик"}</Button></header>
-    {!remoteEnabled ? <div className="mail-demo-note"><ShieldCheck size={16} /><span>Демонстрационная почта · изменения не сохраняются. Отправка отключена.</span></div> : null}
-    {notice ? <div role="status" className="mail-success">{notice}</div> : null}
-    {error || queryError ? <div role="alert" className="mail-alert">{error || mailError(queryError)}{queryError ? <Button compact onClick={() => void refresh()}>Повторить загрузку</Button> : null}</div> : null}
-    {loading && !account ? <div role="status" className="mail-empty">Загружаем почтовые ящики…</div> : !account ? <div className="mail-onboarding"><span className="mail-onboarding__icon"><Mail size={34} /></span><h2>Рабочая почта внутри CRM</h2><p>Подключите личный ящик Majordomo, чтобы читать письма, отвечать клиентам и сохранять нужную переписку в сделках.</p><Button variant="primary" onClick={() => setAccountEditor("new")}><Plus size={17} />Подключить почту</Button><small><ShieldCheck size={15} />Ваш ящик доступен только вам</small></div> : <>
-      <div className="mail-account-bar"><div className="mail-account-choice"><Mail size={18} /><label className="sr-only" htmlFor="mail-account">Мой ящик</label><select id="mail-account" value={account.id} onChange={(event) => { setAccountSelection(event.target.value); setFolderSelection("inbox"); setSelectedId(null); }}>{accounts.map((item) => <option key={item.id} value={item.id}>{item.email}</option>)}</select><span className={`mail-account-status mail-account-status--${account.status}`}>{account.status === "active" ? "Подключён" : account.status === "degraded" ? "Нужна проверка" : "Отключён"}</span></div><div className="mail-account-actions"><Button compact disabled={pending} onClick={() => void run(async () => { if (!remoteEnabled) { setNotice("Демонстрационный режим: проверка соединения недоступна."); return; } const result = await api.post<{ healthy: boolean; detail: string | null }>(`/mail/accounts/${account.id}/check`, {}); setNotice(result.healthy ? "IMAP и SMTP доступны." : "Не удалось подключиться. Проверьте пароль и настройки серверов."); await refresh(); })}><CheckCheck size={15} />Проверить</Button><Button compact disabled={pending} onClick={() => void run(async () => { if (remoteEnabled) { await api.post(`/mail/accounts/${account.id}/sync`, {}); setNotice("Синхронизация поставлена в очередь. Письма появятся автоматически."); } else setNotice("Демонстрационный режим: синхронизация не выполнялась."); await refresh(); })}><RefreshCw size={15} />Обновить</Button><button className="icon-button" aria-label="Настройки моего ящика" onClick={() => setAccountEditor("edit")}><Settings2 size={18} /></button><button className="icon-button" aria-label="Добавить почтовый ящик" onClick={() => setAccountEditor("new")}><Plus size={18} /></button></div></div>
-      {account.status === "disabled" ? <div className="mail-alert">Ящик отключён. Пароль удалён, синхронизация остановлена.<Button compact onClick={() => setAccountEditor("edit")}>Подключить повторно</Button></div> : null}
-      {account.last_error ? <p className="mail-alert">Синхронизация временно недоступна. Проверьте соединение и настройки ящика.</p> : null}
-      <div className={`mail-workspace${selectedId ? " mail-workspace--reading" : ""}`}>
-        <aside className="mail-folders" aria-label="Папки почты"><button type="button" className={!folderSelection ? "mail-folder mail-folder--active" : "mail-folder"} onClick={() => changeFolder("")}><Mail size={17} /><span>Все письма</span></button>{folders.map((folder) => { const Icon = folderIcons[folder.kind] ?? Mail; return <button key={folder.id} className={`mail-folder${folderId === folder.id ? " mail-folder--active" : ""}`} onClick={() => changeFolder(folder.id)}><Icon size={17} /><span>{folder.display_name}</span>{folder.unread_count ? <b>{folder.unread_count}</b> : null}</button>; })}<div className="mail-privacy"><ShieldCheck size={17} /><span>Личный ящик<br />Доступен только вам</span></div><small className="mail-sync-time">{account.last_synced_at ? `Синхронизация: ${new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" }).format(new Date(account.last_synced_at))}` : "Ещё не синхронизирован"}</small></aside>
-        <div className="mail-list"><div className="mail-mobile-folder"><label className="sr-only" htmlFor="mail-folder">Папка</label><select id="mail-folder" value={folderId ?? ""} onChange={(event) => changeFolder(event.target.value)}><option value="">Все письма</option>{folders.map((folder) => <option key={folder.id} value={folder.id}>{folder.display_name}</option>)}</select><ChevronDown size={16} /></div><div className="mail-search"><Search size={17} /><input type="search" aria-label="Поиск по почте" placeholder="Поиск по почте" maxLength={200} value={search} onChange={(event) => { setSearch(event.target.value); setSelectedId(null); }} /></div><label className="mail-unread-filter"><input type="checkbox" checked={unread} onChange={(event) => { setUnread(event.target.checked); setSelectedId(null); }} />Только непрочитанные<span>{messages.length}{messagesQuery.hasNextPage ? "+" : ""}</span></label>
-          <div className="mail-message-list" aria-label="Список писем">{loading && !messages.length ? <div className="mail-empty" role="status">Загружаем письма…</div> : messages.length ? messages.map((message) => <button key={message.id} className={`mail-row${selectedId === message.id ? " mail-row--selected" : ""}${!message.is_read ? " mail-row--unread" : ""}`} onClick={() => void openMessage(message)}><div className="mail-row__top"><strong>{message.direction === "outbound" ? `Кому: ${message.to_addresses.join(", ") || "не указан"}` : message.from_name || message.from_address}</strong><time>{messageDate(message).split(",")[0]}</time></div><div className="mail-row__subject">{!message.is_read ? <span className="mail-unread-dot" /> : null}<span>{message.subject || "Без темы"}</span>{message.is_starred ? <Star className="mail-starred" size={13} /> : null}{message.attachments.length ? <Paperclip size={13} /> : null}</div><p>{message.body_text || mailStatusLabels[message.status]}</p>{message.status !== "received" ? <small className={`mail-message-status mail-message-status--${message.status}`}>{mailStatusLabels[message.status]}</small> : null}</button>) : <div className="mail-empty"><Inbox size={27} /><p>{search || unread ? "Писем по этим условиям нет" : "В папке пока нет писем"}</p><small>{search || unread ? "Попробуйте изменить поиск или фильтр" : "Нажмите «Обновить», чтобы загрузить почту"}</small></div>}{messagesQuery.hasNextPage ? <Button className="mail-load-more" disabled={messagesQuery.isFetchingNextPage} onClick={() => void messagesQuery.fetchNextPage()}>{messagesQuery.isFetchingNextPage ? "Загружаем…" : "Показать ещё"}</Button> : null}</div>
-        </div>
+  async function checkAccount() {
+    if (!remoteEnabled) { setNotice("В деморежиме проверка соединения недоступна."); return; }
+    const result = await api.post<{ healthy: boolean; detail?: string }>(`/mail/accounts/${accountId}/check`, {});
+    if (result.healthy) setNotice("IMAP и SMTP доступны.");
+    else setError(result.detail || "Не удалось подключиться. Проверьте пароль и настройки серверов.");
+    await refresh();
+  }
+  async function syncAccount() {
+    if (remoteEnabled) {
+      try {
+        await api.post(`/mail/accounts/${accountId}/sync`, {});
+      } catch (cause) {
+        if (!(cause instanceof ApiError && cause.status === 429)) throw cause;
+        setNotice("Синхронизация уже запрошена. Повторите через 5 секунд.");
+        await refresh();
+        return;
+      }
+      setNotice("Синхронизация поставлена в очередь. Письма появятся автоматически.");
+    } else setNotice("В деморежиме синхронизация не выполняется.");
+    await refresh();
+  }
+
+  return <section className={`page mail-page${selectedId ? " mail-page--reading" : ""}${expanded && selectedId ? " mail-page--expanded" : ""}`}
+    onKeyDown={(event) => {
+      if (event.defaultPrevented || document.querySelector('[role="dialog"], [role="menu"]')
+        || (event.target as HTMLElement).closest("input, textarea, select, [contenteditable]")) return;
+      if (event.key === "Escape" && selectedId) {
+        if (expanded) setExpanded(false);
+        else closeMessage();
+      }
+      if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        event.currentTarget.querySelector<HTMLInputElement>('input[type="search"]')?.focus();
+      }
+    }}>
+    <header className="mail-header">
+      <h1>Почта</h1>
+      {account && <>
+        <label className="mail-account-choice">
+          <span className={`mail-dot mail-dot--${account.status}`} title={account.status === "active" ? "Подключён" : account.status === "degraded" ? "Нужна проверка" : "Отключён"} />
+          <select aria-label="Мой ящик" value={account.id} onChange={(event) => changeAccount(event.target.value)}>
+            {accounts.map((item) => <option key={item.id} value={item.id}>{item.email}</option>)}
+          </select><ChevronDown size={15} />
+        </label>
+        {!remoteEnabled && <span className="mail-demo" title="Изменения не сохраняются. Отправка отключена.">Демо</span>}
+        <button className="icon-button mail-sync" title="Обновить" aria-label="Обновить" disabled={pending} onClick={() => void run(syncAccount)}><RefreshCw size={17} /></button>
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger className="icon-button" title="Управление почтой" aria-label="Управление почтой"><Settings size={18} /></DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content className="user-menu mail-menu" sideOffset={6} align="end" collisionPadding={8}>
+              <DropdownMenu.Label className="user-menu__identity"><strong>Личный ящик</strong><small>Доступен только вам</small></DropdownMenu.Label>
+              <DropdownMenu.Separator />
+              <DropdownMenu.Item onSelect={() => setAccountEditor("edit")}><Settings size={16} />Настройки моего ящика</DropdownMenu.Item>
+              <DropdownMenu.Item onSelect={() => setPreferencesOpen(true)}><ArrowDownUp size={16} />Порядок и основной ящик</DropdownMenu.Item>
+              <DropdownMenu.Item disabled={pending} onSelect={() => void run(checkAccount)}><CheckCheck size={16} />Проверить подключение</DropdownMenu.Item>
+              <DropdownMenu.Item onSelect={() => setAccountEditor("new")}><Plus size={16} />Добавить почтовый ящик</DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
+        <Button variant="primary" aria-label="Написать письмо" title="Написать письмо" disabled={account.status === "disabled"} onClick={() => setComposer({ account, initial: { ...blankCompose } })}>
+          <Plus size={19} /><span>Написать письмо</span>
+        </Button>
+      </>}
+    </header>
+    {notice && <div role="status" className="mail-success">{notice}<button className="icon-button" aria-label="Закрыть уведомление" onClick={() => setNotice("")}><X size={16} /></button></div>}
+    {(error || queryError) && <div role="alert" className="mail-alert">{error || mailError(queryError)}
+      {queryError ? <Button compact onClick={() => void refresh()}>Повторить загрузку</Button> : <button className="icon-button" aria-label="Закрыть ошибку" onClick={() => setError("")}><X size={16} /></button>}
+    </div>}
+    {loading && !account ? <div role="status" className="mail-empty">Загружаем почтовые ящики…</div> : !account ? <div className="mail-onboarding">
+      <span className="mail-onboarding__icon"><Mail size={34} /></span><h2>Рабочая почта внутри CRM</h2>
+      <p>Подключите личный ящик, чтобы читать письма, отвечать клиентам и сохранять нужную переписку в сделках.</p>
+      <Button variant="primary" onClick={() => setAccountEditor("new")}><Plus size={17} />Подключить почту</Button>
+      <small><ShieldCheck size={15} />Ваш ящик доступен только вам</small>
+    </div> : <>
+      {account.status === "disabled" ? <div className="mail-alert">Ящик отключён. Пароль удалён, синхронизация остановлена.<Button compact onClick={() => setAccountEditor("edit")}>Подключить повторно</Button></div>
+        : account.last_error !== error && (account.last_error || account.status === "degraded") &&
+          <p role="alert" className="mail-alert">{account.last_error || "Синхронизация временно недоступна. Проверьте соединение и настройки ящика."}</p>}
+      <div className="mail-workspace">
+        <MailFolders {...folderProps} account={account} />
+        <MailList {...folderProps} account={account} filter={filter} onFilter={(value) => { setFilter(value); closeMessage(); }}
+          onReset={() => { setFilter("all"); setSearch(""); closeMessage(); }}
+          search={search} onSearch={(value) => { setSearch(value); closeMessage(); }} messages={messages}
+          selectedId={selectedId} loading={loading} pending={pending} onOpen={openMessage}
+          onStar={(message) => void run(() => patchMessage(message, { is_starred: !message.is_starred }))}>
+          {messagesQuery.hasNextPage && <Button className="mail-load-more" disabled={messagesQuery.isFetchingNextPage}
+            onClick={() => void messagesQuery.fetchNextPage()}>{messagesQuery.isFetchingNextPage ? "Загружаем…" : "Показать ещё"}</Button>}
+        </MailList>
         <article className="mail-reader" aria-label="Просмотр письма">
-          {selectedId ? <button className="mail-back" onClick={() => setSelectedId(null)}><ArrowLeft size={18} />К письмам</button> : null}
-          {selected ? <><div className="mail-reader-toolbar"><span className={`mail-message-status mail-message-status--${selected.status}`}>{mailStatusLabels[selected.status]}</span><div>{!canEdit && !["queued", "sending"].includes(selected.status) ? <select className="mail-move-select" aria-label="Переместить письмо" value={selected.folder_id} disabled={pending} onChange={(event) => { const destination = event.target.value; void run(async () => { await patchMessage(selected, { folder_id: destination }); setSelectedId(null); }); }}>{folders.filter((folder) => folder.kind !== "drafts" && !folder.name.startsWith("__")).map((folder) => <option key={folder.id} value={folder.id}>{folder.display_name}</option>)}</select> : null}<button className={`icon-button${selected.is_starred ? " mail-starred" : ""}`} disabled={pending} aria-label={selected.is_starred ? "Убрать звезду" : "Отметить звездой"} onClick={() => void run(() => patchMessage(selected, { is_starred: !selected.is_starred }))}><Star size={18} /></button><button className="icon-button" disabled={pending} aria-label={selected.is_read ? "Отметить непрочитанным" : "Отметить прочитанным"} onClick={() => void run(() => patchMessage(selected, { is_read: !selected.is_read }))}>{selected.is_read ? <Mail size={18} /> : <MailOpen size={18} />}</button>{selected.status === "draft" ? <button className="icon-button" disabled={pending} aria-label="Удалить черновик" onClick={() => void run(async () => { if (remoteEnabled) await api.delete(`/mail/messages/${selected.id}?expected_version=${selected.version}`); else setDemoMessages((current) => current.filter((item) => item.id !== selected.id)); setSelectedId(null); await refresh(); })}><Trash2 size={18} /></button> : trashFolder && selected.folder_id !== trashFolder.id && !["queued", "sending"].includes(selected.status) ? <button className="icon-button" disabled={pending} aria-label="Переместить в корзину" onClick={() => void run(async () => { await patchMessage(selected, { folder_id: trashFolder.id }); setSelectedId(null); })}><Trash2 size={18} /></button> : null}</div></div>
-            <div className="mail-reader-content"><h2>{selected.subject || "Без темы"}</h2><div className="mail-sender"><span className="mail-sender__avatar">{(selected.from_name || selected.from_address).slice(0, 1).toLocaleUpperCase("ru")}</span><div><strong>{selected.from_name || selected.from_address}</strong>{selected.from_name ? <small>{selected.from_address}</small> : null}<small>Кому: {selected.to_addresses.join(", ") || "не указан"}</small>{selected.cc_addresses.length ? <small>Копия: {selected.cc_addresses.join(", ")}</small> : null}{selected.bcc_addresses.length ? <small>Скрытая копия: {selected.bcc_addresses.join(", ")}</small> : null}<time>{messageDate(selected)}</time></div></div>
-              {selected.status === "uncertain" ? <div className="mail-alert">Результат отправки не подтверждён. Письмо могло быть доставлено. Проверьте папку «Отправленные» у провайдера перед повторной отправкой.</div> : null}
-              {selected.status === "failed" ? <div className="mail-alert">Отправить письмо не удалось. Проверьте подключение и откройте письмо в редакторе для повторной отправки.</div> : null}
-              {selected.last_error && !["failed", "uncertain"].includes(selected.status) ? <div className="mail-alert" role="status">{selected.last_error}</div> : null}
-              {threadMessages.length > 1 ? <section className="mail-thread" aria-label="Письма цепочки"><h3>Письма цепочки · {threadMessages.length}{threadQuery.hasNextPage ? "+" : ""}</h3>{threadMessages.filter((message) => message.id !== selected.id).map((message) => <button type="button" key={message.id} onClick={() => void openMessage(message)}><span>{message.from_name || message.from_address}</span><strong>{message.subject || "Без темы"}</strong><time>{messageDate(message)}</time></button>)}{threadQuery.hasNextPage ? <Button compact disabled={threadQuery.isFetchingNextPage} onClick={() => void threadQuery.fetchNextPage()}>Ещё письма цепочки</Button> : null}</section> : null}
-              <div className="mail-body">{selected.body_text || "У этого письма нет текстового содержимого."}</div>
-              {selected.attachments.length ? <div className="mail-attachments"><h3>Вложения · {selected.attachments.length}</h3>{selected.attachments.map((attachment) => <button type="button" className="mail-attachment" key={attachment.id} disabled={pending} onClick={() => void run(async () => { if (remoteEnabled) await downloadMailAttachment(attachment); else setNotice("Демонстрационное вложение: файл не загружен на сервер."); })}><Paperclip size={18} /><span><strong>{attachment.original_filename}</strong><small>{fileSize(attachment.size_bytes)}</small></span><Download size={16} /></button>)}</div> : null}
-              {canEdit ? <Button onClick={() => setComposer({ initial: composeFromMessage(selected, account, "edit"), draft: selected })}><Pencil size={16} />{selected.status === "failed" ? "Редактировать и повторить" : "Редактировать черновик"}</Button> : <div className="mail-reply-actions"><Button disabled={pending} onClick={() => setComposer({ initial: composeFromMessage(selected, account, "reply") })}><Reply size={16} />Ответить</Button><Button disabled={pending} onClick={() => setComposer({ initial: composeFromMessage(selected, account, "reply-all") })}><ReplyAll size={16} />Ответить всем</Button><Button disabled={pending} onClick={() => setComposer({ initial: composeFromMessage(selected, account, "forward"), forward: true, forwardedAttachments: selected.attachments })}><Forward size={16} />Переслать</Button></div>}
-              {canShare ? <div className="mail-crm-link"><div><Link2 size={18} /><span><strong>Связь с CRM</strong><small>Поделитесь выбранным письмом в сделке</small></span></div><Button compact onClick={() => setLinking(true)}>Прикрепить к сделке</Button>{selected.linked_deal_ids.length ? <div className="mail-linked-deals">{selected.linked_deal_ids.map((id, index) => <Link key={id} to={`/deals?deal=${encodeURIComponent(id)}`}>Открыть связанную сделку {index + 1}</Link>)}</div> : null}</div> : null}
-              {canShare ? <MailCrmActions key={selected.id} message={selected} account={account} onChanged={refresh} /> : null}
-            </div></> : detailQuery.isError ? <div className="mail-empty" role="alert">{mailError(detailQuery.error)}<Button onClick={() => void detailQuery.refetch()}>Повторить</Button></div> : <div className="mail-reader-placeholder"><span><MailOpen size={33} /></span><h2>{selectedId && detailQuery.isFetching ? "Загружаем письмо…" : "Выберите письмо"}</h2><p>Здесь появится переписка, вложения<br />и связь с вашей CRM</p></div>}
+          {selectedId && <button className="icon-button mail-back" aria-label="К письмам" onClick={closeMessage}><ArrowLeft size={21} /></button>}
+          {selected ? <MailReader account={account} message={selected} folders={folders} pending={pending}
+            expanded={expanded} onExpand={() => setExpanded(!expanded)} previous={messages[index - 1]} next={index >= 0 ? messages[index + 1] : undefined}
+            onOpen={openMessage} refresh={refresh} onLink={() => setLinking(true)}
+            onFlag={(patch) => void run(() => patchMessage(selected, patch))}
+            onMove={(folder_id) => void run(async () => {
+              await patchMessage(selected, { folder_id });
+              closeMessage();
+            })}
+            onDeleteDraft={() => void run(async () => {
+              if (remoteEnabled) await api.delete(`/mail/messages/${selected.id}?expected_version=${selected.version}`);
+              else setDemoMessages((current) => current.filter((item) => item.id !== selected.id));
+              closeMessage();
+              await refresh();
+            })}
+            onDownload={(attachment) => void run(async () => {
+              if (remoteEnabled) await downloadMailAttachment(attachment);
+              else setNotice("Демонстрационное вложение. Файл не загружен на сервер.");
+            })}
+            onCompose={(mode) => setComposer({
+              account, initial: composeFromMessage(selected, account, mode),
+              draft: mode === "edit" ? selected : undefined,
+              forward: mode === "forward", forwardedAttachments: mode === "forward" ? selected.attachments : undefined,
+            })}>
+            {threadMessages.length > 1 && <section className="mail-thread" aria-label="Письма цепочки">
+              <h3>Письма цепочки · {threadMessages.length}{threadQuery.hasNextPage ? "+" : ""}</h3>
+              {threadMessages.filter((message) => message.id !== selected.id).map((message) =>
+                <button type="button" key={message.id} onClick={() => void openMessage(message)}>
+                  <span>{message.from_name || message.from_address}</span><strong>{message.subject || "Без темы"}</strong><time>{messageDate(message)}</time>
+                </button>)}
+              {threadQuery.hasNextPage && <Button compact disabled={threadQuery.isFetchingNextPage} onClick={() => void threadQuery.fetchNextPage()}>Ещё письма цепочки</Button>}
+            </section>}
+          </MailReader> : detailQuery.isError ? <div className="mail-empty" role="alert">{mailError(detailQuery.error)}<Button onClick={() => void detailQuery.refetch()}>Повторить</Button></div>
+            : <div className="mail-reader-placeholder"><span><MailOpen size={33} /></span><h2>{selectedId && detailQuery.isFetching ? "Загружаем письмо…" : "Выберите письмо"}</h2><p>Здесь появится переписка, вложения<br />и связь с вашей CRM</p></div>}
         </article>
       </div>
     </>}
-    {accountEditor ? <MailAccountEditor key={`${accountEditor}-${account?.id ?? "new"}`} account={accountEditor === "edit" ? account : undefined} onClose={() => setAccountEditor(null)} onSaved={saveAccount} onConflict={refresh} onDisconnect={accountEditor === "edit" && account ? async () => { if (remoteEnabled) await api.delete(`/mail/accounts/${account.id}?expected_version=${account.version}`); else setDemoAccounts((current) => current.filter((item) => item.id !== account.id)); setAccountSelection(""); setSelectedId(null); setAccountEditor(null); await refresh(); setNotice("Ящик отключён. Копии писем в сделках сохранены."); } : undefined} /> : null}
-    {composer && account ? <MailComposer account={account} {...composer} onClose={() => setComposer(null)} onSave={saveCompose} onRemoveAttachment={async (message, attachment) => { if (remoteEnabled) { await api.delete(`/mail/attachments/${attachment.id}?expected_version=${message.version}`); const fresh = await api.get<MailMessage>(`/mail/messages/${message.id}`); storeMessage(fresh); await refresh(); return fresh; } const fresh = { ...message, attachments: message.attachments.filter((item) => item.id !== attachment.id), version: message.version + 1 }; storeMessage(fresh); return fresh; }} onConflict={async (id) => { const message = await api.get<MailMessage>(`/mail/messages/${id}`); storeMessage(message); await refresh(); return message; }} /> : null}
+    {accountEditor ? <MailAccountEditor key={`${accountEditor}-${account?.id ?? "new"}`} account={accountEditor === "edit" ? account : undefined} onClose={() => setAccountEditor(null)} onSaved={saveAccount} onConflict={refresh} onDisconnect={accountEditor === "edit" && account ? async () => { if (remoteEnabled) await api.delete(`/mail/accounts/${account.id}?expected_version=${account.version}`); else setDemoAccounts((current) => current.filter((item) => item.id !== account.id)); changeAccount(""); setAccountEditor(null); await refresh(); setNotice("Ящик отключён. Копии писем в сделках сохранены."); } : undefined} /> : null}
+    {preferencesOpen && <MailPreferences accounts={accounts} onClose={() => setPreferencesOpen(false)}
+      onSave={savePreferences} onReload={async () => (await accountsQuery.refetch({ throwOnError: true })).data!.items} />}
+    {composer ? <MailComposer {...composer} onClose={() => setComposer(null)} onSave={saveCompose} onRemoveAttachment={async (message, attachment) => { if (remoteEnabled) { await api.delete(`/mail/attachments/${attachment.id}?expected_version=${message.version}`); const fresh = await api.get<MailMessage>(`/mail/messages/${message.id}`); storeMessage(fresh); await refresh(); return fresh; } const fresh = { ...message, attachments: message.attachments.filter((item) => item.id !== attachment.id), version: message.version + 1 }; storeMessage(fresh); return fresh; }} onConflict={async (id) => { const message = await api.get<MailMessage>(`/mail/messages/${id}`); storeMessage(message); await refresh(); return message; }} /> : null}
     {linking && selected ? <MailLinkDialog message={selected} onClose={() => setLinking(false)} onLink={async (dealId) => { if (remoteEnabled) await api.post(`/mail/messages/${selected.id}/link`, { deal_id: dealId }); else storeMessage({ ...selected, linked_deal_ids: [...new Set([...selected.linked_deal_ids, dealId])] }); await refresh(); setLinking(false); setNotice("Копия письма прикреплена к сделке."); }} /> : null}
   </section>;
 }

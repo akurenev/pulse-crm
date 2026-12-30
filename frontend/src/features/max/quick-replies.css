@@ -1,0 +1,31 @@
+.mx-composer-actions { container-type: inline-size; flex-wrap: wrap; }
+.mx-composer-actions > button[type=button] { min-width: 40px; min-height: 40px; justify-content: center; border-radius: 8px; }
+.mx-composer form .mx-composer-actions .mx-replies-trigger { color: var(--accent); font-weight: 600; }
+.mx-composer-actions > button[type=button]:hover { background: var(--accent-soft); }
+@container (max-width: 390px) {
+  .mx-composer-actions .mx-attach-size { display: none; }
+}
+@container (max-width: 330px) {
+  .mx-replies-trigger .mx-replies-label { display: none; }
+  .mx-composer-actions .mx-replies-trigger { background: var(--accent-soft); }
+}
+.mx-replies { overflow-wrap: anywhere; }
+.mx-replies-tools { flex-wrap: wrap; }
+.mx-replies-tools .mx-search { flex: 1 1 220px; min-width: 0; }
+.mx-replies-list { display: grid; grid-template-columns: minmax(0, 1fr); max-height: clamp(150px, 100dvh - 350px, 50dvh); overflow-y: auto; overscroll-behavior: contain; }
+.mx-replies-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.mx-replies-row + .mx-replies-row { border-top: 1px solid var(--border); }
+.mx-replies-row .icon-button { width: 42px; height: 42px; flex: none; }
+.mx-replies-item { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-radius: 8px; padding: 12px 10px; text-align: left; font-size: 14px; }
+.mx-replies-item > span { min-width: 0; overflow-wrap: anywhere; }
+.mx-replies-item > svg { flex: none; color: #586780; }
+.mx-replies-item:hover, .mx-replies-item:focus-visible { background: var(--accent-soft); color: var(--accent); outline-offset: -2px; }
+.mx-modal .mx-replies-item small { margin-top: 4px; font-size: 13px; line-height: 1.45; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.mx-replies .mx-replies-delete { margin-right: auto; color: #a72c1b; }
+@media (max-width: 520px) {
+  .mx-replies-tools .mx-search { flex-basis: 100%; }
+  .mx-replies-tools .button { flex: 1; }
+  .mx-modal .mx-replies :is(input, textarea) { font-size: 16px; }
+  .mx-replies .dialog-actions .button { padding-inline: 10px; }
+  .mx-replies .dialog-actions { flex-wrap: wrap; }
+}

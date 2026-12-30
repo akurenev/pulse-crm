@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
 from app.db import get_session
+from app.integrations.android_subscriptions import remove_android_device
 from app.models import (
     Invitation,
     McpGrant,
@@ -244,6 +245,7 @@ async def logout(
         .where(Session.id == context.session.id, Session.revoked_at.is_(None))
         .values(revoked_at=datetime.now(UTC))
     )
+    await remove_android_device(db, context.session)
     await db.commit()
     response.delete_cookie(SESSION_COOKIE, path="/")
 

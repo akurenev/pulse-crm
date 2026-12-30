@@ -33,6 +33,20 @@ describe("api.delete", () => {
   });
 });
 
+describe("api.putBlob", () => {
+  it("keeps CSRF protection when uploading a raw file with a custom content type", async () => {
+    const file = new File(["sample"], "test.apk");
+    const contentType = "application/vnd.android.package-archive";
+    await api.putBlob("/android/release", file, contentType);
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/android/release", expect.objectContaining({
+      method: "PUT",
+      body: file,
+      credentials: "include",
+      headers: expect.objectContaining({ "Content-Type": contentType, "X-CSRF-Token": "csrf-test" }),
+    }));
+  });
+});
+
 describe("api.postBlob", () => {
   it("downloads binary data with the session cookie and CSRF protection", async () => {
     fetchMock.mockResolvedValueOnce(new Response("test-xlsx", { headers: { "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" } }));

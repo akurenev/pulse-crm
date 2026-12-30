@@ -20,6 +20,7 @@ async function request<T>(path: string, init?: RequestInit, asBlob = false): Pro
   const multipart = typeof FormData !== "undefined" && init?.body instanceof FormData;
   const response = await fetch(`${API_ROOT}${path}`, {
     credentials: "include",
+    ...init,
     headers: {
       ...(!multipart ? { "Content-Type": "application/json" } : {}),
       ...(csrfToken && !["GET", "HEAD", "OPTIONS"].includes(method)
@@ -27,7 +28,6 @@ async function request<T>(path: string, init?: RequestInit, asBlob = false): Pro
         : {}),
       ...init?.headers,
     },
-    ...init,
   });
 
   if (!response.ok) {
@@ -50,6 +50,8 @@ export const api = {
     request<Blob>(path, { ...init, method: "POST", body: JSON.stringify(body) }, true),
   put: <T>(path: string, body: unknown) =>
     request<T>(path, { method: "PUT", body: JSON.stringify(body) }),
+  putBlob: <T>(path: string, body: Blob, contentType: string) =>
+    request<T>(path, { method: "PUT", body, headers: { "Content-Type": contentType } }),
   patch: <T>(path: string, body: unknown) =>
     request<T>(path, { method: "PATCH", body: JSON.stringify(body) }),
   upload: <T>(path: string, body: FormData) =>

@@ -1,16 +1,18 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { demoDraft, demoMailAccount, demoMailFolders, demoMailMessages } from "../features/mail/demo";
-import type { MailMessage } from "../types/mail";
+import { ApiError } from "../lib/api";
+import type { MailAccount, MailMessage } from "../types/mail";
 import MailPage from "./MailPage";
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn(), upload: vi.fn() }));
+const mode = vi.hoisted(() => ({ remote: true }));
+const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), delete: vi.fn(), upload: vi.fn() }));
 vi.mock("../lib/api", () => ({
-  remoteEnabled: true, api: mocks,
+  get remoteEnabled() { return mode.remote; }, api: mocks,
   ApiError: class ApiError extends Error { constructor(message: string, public readonly status: number) { super(message); } },
 }));
 vi.mock("../features/mail/MailCrmActions", () => ({ MailCrmActions: () => null }));
@@ -20,20 +22,25 @@ const storageSet = vi.fn();
 let messages: MailMessage[];
 let record: MailMessage;
 const account = { ...demoMailAccount, has_credentials: true };
+const second = { ...account, id: "sales", email: "sales@example.com", is_default: false };
+const disabled = { ...account, id: "old", email: "old@example.com", status: "disabled" as const, has_credentials: false, is_default: false };
+let accounts: MailAccount[];
 
 function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  return render(<MemoryRouter><QueryClientProvider client={client}><MailPage /></QueryClientProvider></MemoryRouter>);
+  return { ...render(<MemoryRouter><QueryClientProvider client={client}><MailPage /></QueryClientProvider></MemoryRouter>), client };
 }
 
 beforeEach(() => {
+  mode.remote = true;
+  accounts = [account];
   storageSet.mockReset();
   vi.stubGlobal("localStorage", { setItem: storageSet });
   Object.values(mocks).forEach((mock) => mock.mockReset());
   record = { ...demoMailMessages[0], is_read: true, body_html: '<img src="https://example.com/tracker" onerror="alert(1)">', version: 3 };
   messages = [record];
   mocks.get.mockImplementation((path: string) => {
-    if (path === "/mail/accounts") return Promise.resolve({ items: [account] });
+    if (path === "/mail/accounts") return Promise.resolve({ items: accounts });
     if (path.endsWith("/folders")) return Promise.resolve({ items: demoMailFolders });
     if (path.includes("/messages?")) return Promise.resolve({ items: messages, next_cursor: null });
     if (path.startsWith("/mail/messages/")) return Promise.resolve(record);
@@ -46,7 +53,233 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
+async function preferences(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole("button", { name: "Управление почтой" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Порядок и основной ящик" }));
+  return within(await screen.findByRole("dialog", { name: "Порядок и основной ящик" }));
+}
+
+describe("personal mailbox preferences", () => {
+  it("orders the full list independently of the default, keeping the current account until next visit", async () => {
+    const user = userEvent.setup();
+    accounts = [{ ...account, is_default: false }, { ...second, is_default: true }, disabled];
+    const page = renderPage();
+    const picker = await screen.findByRole("combobox", { name: "Мой ящик" });
+    expect(picker).toHaveValue(second.id);
+    const dialog = await preferences(user);
+    expect(dialog.getByRole("radio", { name: /old@example.com/ })).toBeDisabled();
+    expect(dialog.getByRole("radio", { name: /sales@example.com/ })).toBeChecked();
+    expect(dialog.getByRole("button", { name: "Переместить выше — employee@example.com" })).toBeDisabled();
+    await user.click(dialog.getByRole("button", { name: "Переместить выше — sales@example.com" }));
+    await user.click(dialog.getByRole("radio", { name: "Основной ящик — employee@example.com" }));
+    accounts = [second, account, disabled];
+    mocks.put.mockResolvedValueOnce({ items: accounts });
+    await user.click(dialog.getByRole("button", { name: "Сохранить" }));
+    await screen.findByText("Настройки ящиков сохранены.");
+    expect(mocks.put).toHaveBeenCalledExactlyOnceWith("/mail/accounts/preferences", {
+      account_ids: [second.id, account.id, disabled.id], default_account_id: account.id,
+    });
+    expect(within(picker).getAllByRole("option").map((option) => option.textContent)).toEqual(accounts.map((row) => row.email));
+    expect(picker).toHaveValue(second.id);
+    page.unmount();
+    renderPage();
+    expect(await screen.findByRole("combobox", { name: "Мой ящик" })).toHaveValue(account.id);
+    expect(storageSet).not.toHaveBeenCalled();
+  });
+
+  it("reloads a conflicting mailbox list and asks for review before retrying", async () => {
+    const user = userEvent.setup();
+    accounts = [account, second];
+    mocks.put.mockRejectedValueOnce(new ApiError("stale account list", 409));
+    renderPage();
+    const dialog = await preferences(user);
+    await user.click(dialog.getByRole("radio", { name: /sales@example.com/ }));
+    accounts = [account, disabled];
+    await user.click(dialog.getByRole("button", { name: "Сохранить" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent("Список ящиков изменился");
+    expect(dialog.queryByRole("radio", { name: /sales@example.com/ })).not.toBeInTheDocument();
+    expect(dialog.getByRole("radio", { name: /employee@example.com/ })).toBeChecked();
+    expect(dialog.getByRole("radio", { name: /old@example.com/ })).toBeDisabled();
+    await user.click(dialog.getByRole("button", { name: "Отмена" }));
+    expect(mocks.put).toHaveBeenCalledTimes(1);
+  });
+
+  it("can reorder disconnected mailboxes without selecting a disabled sender", async () => {
+    const user = userEvent.setup();
+    const other = { ...disabled, id: "former", email: "former@example.com" };
+    accounts = [disabled, other];
+    mocks.put.mockResolvedValueOnce({ items: [other, disabled] });
+    renderPage();
+    expect(await screen.findByRole("button", { name: "Написать письмо" })).toBeDisabled();
+    const dialog = await preferences(user);
+    await user.click(dialog.getByRole("button", { name: "Переместить ниже — old@example.com" }));
+    await user.click(dialog.getByRole("button", { name: "Сохранить" }));
+    expect(mocks.put).toHaveBeenCalledWith("/mail/accounts/preferences", {
+      account_ids: [other.id, disabled.id], default_account_id: null,
+    });
+  });
+
+  it("retains the sender while composing and never sends using a replacement mailbox", async () => {
+    const user = userEvent.setup();
+    accounts = [account, second];
+    const { client } = renderPage();
+    await user.click(await screen.findByRole("button", { name: "Написать письмо" }));
+    const dialog = within(screen.getByRole("dialog"));
+    const body = dialog.getByRole("textbox", { name: "Текст письма" });
+    await user.type(body, "Важный текст");
+    await act(async () => {
+      client.setQueryData(["mail", "accounts"], { items: [{ ...second, is_default: true }] });
+    });
+    await user.click(dialog.getByRole("button", { name: "Сохранить черновик" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent("больше недоступны");
+    expect(dialog.getByText(/employee@example.com/)).toBeVisible();
+    expect(body).toHaveValue("Важный текст");
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
+  it("applies order and default locally in demo mode without sending data", async () => {
+    mode.remote = false;
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(screen.getByRole("button", { name: "Управление почтой" }));
+    await user.click(screen.getByRole("menuitem", { name: "Добавить почтовый ящик" }));
+    await user.type(screen.getByRole("textbox", { name: "Адрес почты" }), second.email);
+    await user.click(screen.getByRole("button", { name: "Подключить ящик" }));
+    const dialog = await preferences(user);
+    await user.click(dialog.getByRole("button", { name: "Переместить выше — sales@example.com" }));
+    await user.click(dialog.getByRole("radio", { name: /sales@example.com/ }));
+    await user.click(dialog.getByRole("button", { name: "Сохранить" }));
+    const updated = await preferences(user);
+    expect(updated.getAllByRole("radio")[0]).toHaveAccessibleName("Основной ящик — sales@example.com");
+    expect(updated.getAllByRole("radio")[0]).toBeChecked();
+    expect(mocks.put).not.toHaveBeenCalled();
+    expect(mocks.post).not.toHaveBeenCalled();
+    expect(storageSet).not.toHaveBeenCalled();
+  });
+});
+
 describe("personal mailbox", () => {
+  it("submits corrected protocol pairs without changing the password", async () => {
+    const user = userEvent.setup();
+    accounts = [{ ...account, smtp_port: 587, smtp_security: "ssl" }];
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Управление почтой" }));
+    await user.click(screen.getByRole("menuitem", { name: "Настройки моего ящика" }));
+    const dialog = within(screen.getByRole("dialog"));
+    await user.selectOptions(dialog.getByRole("combobox", { name: "Порт и защита SMTP" }), "587");
+    await user.selectOptions(dialog.getByRole("combobox", { name: "Порт и защита IMAP" }), "143");
+    await user.click(dialog.getByRole("button", { name: "Сохранить настройки" }));
+    expect(mocks.patch).toHaveBeenCalledExactlyOnceWith(`/mail/accounts/${account.id}`, {
+      expected_version: account.version, display_name: account.display_name, sync_days: account.sync_days,
+      imap_port: 143, imap_security: "starttls", smtp_port: 587, smtp_security: "starttls",
+    });
+  });
+
+  it("shows the server's safe check result and sync warning as plain text", async () => {
+    const user = userEvent.setup();
+    accounts = [{ ...account, status: "degraded", last_error: 'Ошибка IMAP <img src="https://example.com/test.png">' }];
+    mocks.post.mockResolvedValueOnce({ healthy: false, detail: "Проверьте порт и шифрование SMTP." });
+    const { container } = renderPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent(accounts[0].last_error!);
+    expect(container.querySelector("img")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Управление почтой" }));
+    await user.click(screen.getByRole("menuitem", { name: "Проверить подключение" }));
+    expect(await screen.findByText("Проверьте порт и шифрование SMTP.")).toBeVisible();
+  });
+
+  it("shows a short wait instead of announcing a queued job when sync is throttled", async () => {
+    const user = userEvent.setup();
+    mocks.post.mockRejectedValueOnce(new ApiError("sync already requested", 429));
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Обновить" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Повторите через 5 секунд");
+    expect(screen.queryByText(/поставлена в очередь/)).not.toBeInTheDocument();
+  });
+
+  it("closes an externally removed message and returns to the same list on refresh", async () => {
+    const user = userEvent.setup();
+    const { container, client } = renderPage();
+    const row = await screen.findByRole("button", { name: /Тестовый клиент/ });
+    await user.click(row);
+    await user.click(await screen.findByRole("button", { name: "Развернуть письмо" }));
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((path: string, init?: RequestInit) =>
+      path === `/mail/messages/${record.id}` ? Promise.reject(new ApiError("missing", 404)) : get(path, init));
+    messages = [];
+    mocks.post.mockResolvedValueOnce({ queued: true });
+    await user.click(screen.getByRole("button", { name: "Обновить" }));
+    await screen.findByText("Письмо удалено или перемещено.");
+    await waitFor(() => expect(container.querySelector(".mail-page--reading")).toBeNull());
+    expect(row).not.toBeInTheDocument();
+    expect(screen.queryByText(/возможную дату поставки/)).not.toBeInTheDocument();
+    expect(client.getQueryData(["mail", "message", record.id])).toBeUndefined();
+    expect(screen.getByText("Выберите письмо")).toBeVisible();
+  });
+
+  it("keeps the unsaved reply when the source disappears during a background refresh", async () => {
+    const user = userEvent.setup();
+    const { client, container } = renderPage();
+    await user.click(await screen.findByRole("button", { name: /Тестовый клиент/ }));
+    await user.click(await screen.findByRole("button", { name: "Ответить" }));
+    const body = screen.getByRole("textbox", { name: "Текст письма" });
+    await user.clear(body);
+    await user.type(body, "Несохранённый ответ");
+    messages = [];
+    mocks.get.mockRejectedValueOnce(new ApiError("missing", 404));
+    await act(async () => { await client.invalidateQueries({ queryKey: ["mail", "message", record.id] }); });
+    await waitFor(() => expect(container.querySelector(".mail-page--reading")).toBeNull());
+    expect(body).toBeVisible();
+    expect(body).toHaveValue("Несохранённый ответ");
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
+  it("keeps the open message when a background refresh fails temporarily", async () => {
+    const user = userEvent.setup();
+    const { client } = renderPage();
+    await user.click(await screen.findByRole("button", { name: /Тестовый клиент/ }));
+    const reader = screen.getByRole("article", { name: "Просмотр письма" });
+    await within(reader).findByText(/возможную дату поставки/);
+    mocks.get.mockRejectedValueOnce(new ApiError("temporarily unavailable", 503));
+    const queryKey = ["mail", "message", record.id];
+    await act(async () => { await client.invalidateQueries({ queryKey }); });
+    expect(client.getQueryState(queryKey)?.status).toBe("error");
+    expect(within(reader).getByText(/возможную дату поставки/)).toBeVisible();
+    expect(screen.queryByText("Письмо удалено или перемещено.")).not.toBeInTheDocument();
+  });
+
+  it("requests starred messages from the server, honoring the folder and search", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByRole("button", { name: /Тестовый клиент/ });
+    await user.click(screen.getByRole("button", { name: "Со звездой" }));
+    await user.type(screen.getByRole("searchbox"), "client");
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledWith(
+      expect.stringContaining("folder_id=demo-inbox&search=client&starred=true"), expect.anything(),
+    ));
+    await user.click(screen.getByRole("button", { name: "Все письма" }));
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledWith(
+      expect.stringContaining("messages?limit=50&search=client&starred=true"), expect.anything(),
+    ));
+  });
+
+  it("passes only an HTTPS download and the attachment name to Android", async () => {
+    const user = userEvent.setup();
+    const postMessage = vi.fn();
+    vi.stubGlobal("PulseDownload", { postMessage });
+    const attachment = record.attachments[0];
+    const url = "https://files.example.com/sample.pdf";
+    mocks.post.mockResolvedValueOnce({ url: "http://files.example.com/sample.pdf" }).mockResolvedValueOnce({ url });
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: /Тестовый клиент/ }));
+    const download = await screen.findByRole("button", { name: /Предложение.pdf/ });
+    await user.click(download);
+    await screen.findByRole("alert");
+    expect(postMessage).not.toHaveBeenCalled();
+    await user.click(download);
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ url, name: attachment.original_filename }));
+    expect(storageSet).not.toHaveBeenCalled();
+  });
+
   it("opens a related thread message through its full detail endpoint", async () => {
     const user = userEvent.setup();
     const related = { ...record, id: "related-message", subject: "Ответ по срокам", body_text: "Полный текст связанного письма, загруженный отдельным запросом.", received_at: "2026-10-20T09:00:00Z" };
@@ -110,7 +343,6 @@ describe("personal mailbox", () => {
   });
 
   it("retains the saved draft and pending files when upload fails; retry sends only after upload", async () => {
-    const { ApiError } = await import("../lib/api");
     const user = userEvent.setup();
     const steps: string[] = [];
     mocks.post.mockImplementation((path: string, body: unknown) => {
@@ -139,7 +371,6 @@ describe("personal mailbox", () => {
   });
 
   it("preserves typed text after a draft conflict and retries with the refreshed version", async () => {
-    const { ApiError } = await import("../lib/api");
     const user = userEvent.setup();
     record = { ...record, status: "draft", direction: "outbound" };
     messages = [record];

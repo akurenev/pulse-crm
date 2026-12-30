@@ -226,6 +226,7 @@ export type ApiChannelKind = "email" | "telegram" | "max";
 export type ApiConnectionStatus = "disabled" | "active" | "degraded";
 
 export interface ApiChannelConnection {
+  max_public_url?: string | null;
   id: string;
   kind: ApiChannelKind;
   name: string;
@@ -279,7 +280,7 @@ export interface ApiWebhookEndpointCreated extends ApiWebhookEndpoint {
 }
 
 export type ApiNotificationAudience = "employee" | "client";
-export type ApiNotificationChannel = "in_app" | "email" | "telegram" | "max";
+export type ApiNotificationChannel = "in_app" | "push" | "in_app_only" | "email" | "telegram" | "max";
 
 export interface ApiNotificationTemplate {
   id: string;
@@ -408,6 +409,8 @@ export interface ApiBackgroundJob {
 }
 
 export interface ApiInAppNotification {
+  target_entity_type?: string | null;
+  target_entity_id?: string | null;
   id: string;
   subject: string | null;
   body: string;

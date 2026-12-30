@@ -12,7 +12,8 @@ const DISMISSED_AT_KEY = "pulse:pwa-install-dismissed-at";
 const DISMISSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 function isStandalone() {
-  return window.matchMedia?.("(display-mode: standalone)").matches
+  return navigator.userAgent.includes("PulseAndroid/")
+    || window.matchMedia?.("(display-mode: standalone)").matches
     || Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
 }
 

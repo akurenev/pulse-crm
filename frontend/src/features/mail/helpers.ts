@@ -6,7 +6,10 @@ export const mailStatusLabels: Record<MailMessage["status"], string> = {
   sent: "Отправлено", failed: "Ошибка отправки", uncertain: "Доставка не подтверждена",
 };
 
+class WebViewUpdateRequired extends Error {}
+
 export function mailError(error: unknown): string {
+  if (error instanceof WebViewUpdateRequired) return "Чтобы сохранить вложение, обновите Android System WebView и откройте CRM заново.";
   if (error instanceof ApiError) {
     if (error.status === 409) return "Письмо или ящик уже изменены. Данные обновлены; проверьте их и повторите действие. Текст редактора сохранён.";
     if (error.status === 413) return "Файл слишком большой. Уменьшите его размер и повторите загрузку.";
@@ -56,9 +59,11 @@ export function composeFromMessage(message: MailMessage, account: MailAccount, m
   };
 }
 
+const dateFormat = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+
 export function messageDate(message: MailMessage): string {
   const value = message.received_at ?? message.sent_at ?? message.created_at;
-  return new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }).format(new Date(value));
+  return dateFormat.format(new Date(value));
 }
 
 export function fileSize(size: number): string {
@@ -66,8 +71,15 @@ export function fileSize(size: number): string {
 }
 
 export async function downloadMailAttachment(attachment: MailAttachment) {
+  const bridge = (window as Window & { PulseDownload?: { postMessage: (value: string) => void } }).PulseDownload;
+  if (!bridge && navigator.userAgent.includes("PulseAndroid/")) throw new WebViewUpdateRequired();
   const result = await api.post<{ url: string; expires_in: number }>(`/mail/attachments/${attachment.id}/download`, {});
   const parsed = new URL(result.url, window.location.origin);
-  if (!["https:", "http:"].includes(parsed.protocol)) throw new Error("Invalid download URL");
+  if (!["https:", "http:"].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error("Invalid download URL");
+  if (bridge) {
+    if (parsed.protocol !== "https:") throw new Error("Invalid download URL");
+    bridge.postMessage(JSON.stringify({ url: parsed.href, name: attachment.original_filename }));
+    return;
+  }
   const link = document.createElement("a"); link.href = parsed.href; link.rel = "noopener noreferrer"; link.target = "_blank"; link.download = attachment.original_filename; link.click();
 }
